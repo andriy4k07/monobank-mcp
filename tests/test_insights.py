@@ -9,7 +9,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from monobank_mcp.cache import CacheStore
-from monobank_mcp.ledger import find_own_transfers
+from monobank_mcp.ledger import find_own_transfers, is_refund
 from monobank_mcp.server import create_server
 from monobank_mcp.tools.common import KYIV, convert_to, rate_lookup, to_units
 
@@ -301,7 +301,7 @@ async def test_financial_summary(store, server, monkeypatch):
     put(store, "card", at("2025-08-20"), -1, "початок кешу")
     for month in ("09", "10", "11"):
         put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
-    put(store, "card", at("2025-12-01"), 1000, "Зарплата")
+    put(store, "card", at("2025-12-01"), 1000, "Зарплата", mcc=4829)
     put(store, "card", at("2025-12-05"), -300, "Магазин")
     put(store, "usd", at("2025-12-06"), -2.5, "Таксі", 4121)  # 100 грн
     put(store, "card", at("2025-12-07"), -500, mcc=4829)  # між своїми
@@ -385,3 +385,30 @@ async def test_conversion_uses_rate_of_transaction_day(store, server):
     data = await call_tool(server, "analyze_spending", {"currency": 840})
     assert data["totals"]["totalOut"] == -11
     assert data["transactionsAtLatestRate"] == 0  # долар у долар: курс не потрібен
+
+
+# ------------------------------------------------------------- повернення
+
+
+@pytest.mark.parametrize("amount, description, mcc, expected", [
+    (1, "Скасування. Магазин", 4829, True),
+    (50, "Rozetka", 5732, True),
+    (-50, "Rozetka", 5732, False),
+    (50, "Від: Іван П.", 4829, False),
+    (50, "Поповнення готівкою", 6011, False),
+    (50, "Виграш", 7995, False),
+    (50, "Невідомо", None, False),
+])
+def test_is_refund(amount, description, mcc, expected):
+    assert is_refund({"amount": amount, "description": description, "mcc": mcc}) is expected
+
+
+async def test_summary_separates_refunds_from_income(store, server):
+    put(store, "card", NOW, 1000, "Від: Іван П.", mcc=4829)
+    put(store, "card", NOW, -300, "Rozetka", mcc=5732)
+    put(store, "card", NOW, 100, "Скасування. Rozetka", mcc=5732)
+    data = await call_tool(server, "get_financial_summary")
+    assert (data["income"], data["refunds"], data["expenses"], data["net"]) == (1000, 100, 300, 800)
+    assert data["savingsRatePercent"] == 80
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalIn"] == 1100 and data["refunds"] == 100

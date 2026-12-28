@@ -40,6 +40,20 @@ def categorize(record: dict, rules: dict[str, str]) -> str:
     return rules[matched] if matched else mcc_label(record.get("mcc"))
 
 
+def is_refund(record: dict) -> bool:
+    """Скасування чи повернення покупки, а не дохід.
+
+    Банк позначає скасування в описі; інакше зарахування з MCC магазину — це
+    повернення. Фінансові MCC (перекази, готівка, 6xxx) і виграші — дохід.
+    """
+    if (record.get("amount") or 0) <= 0:
+        return False
+    if str(record.get("description") or "").strip().casefold().startswith("скасування"):
+        return True
+    mcc = record.get("mcc")
+    return bool(mcc) and mcc not in TRANSFER_MCC and not 6000 <= mcc <= 6999 and mcc != 7995
+
+
 def _money_keys(record: dict, currency: int | None) -> set[tuple[int, int]]:
     """Суми, за якими впізнається друга половина: у валюті рахунку та операції."""
     pairs = (

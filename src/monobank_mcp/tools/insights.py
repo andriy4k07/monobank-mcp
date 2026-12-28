@@ -289,7 +289,8 @@ def summary(
     regular = recurring(store, rates, selected, now_ts)
 
     totals = spent["totals"]
-    income, expenses = totals["totalIn"], abs(totals["totalOut"])
+    income = round(totals["totalIn"] - spent["refunds"], 2)
+    expenses = abs(totals["totalOut"])
     data = _data_quality(store, selected, now_ts, _month_start(target - 3), end)
     if spent["transactionsSkippedNoRate"] or compared["transactionsSkippedNoRate"]:
         data["warnings"].append(
@@ -308,6 +309,7 @@ def summary(
         "incomplete": compared["incomplete"],
         "currency": 980,
         "income": income,
+        "refunds": spent["refunds"],
         "expenses": expenses,
         "net": totals["net"],
         "savingsRatePercent": round(totals["net"] / income * 100, 1) if income else None,
@@ -338,7 +340,8 @@ def summary(
         "transactionsSkippedNoRate": spent["transactionsSkippedNoRate"],
         "data": data,
         "note": (
-            "income включає повернення; expenses — додатна сума витрат. recurring — "
+            "refunds — повернення й скасування покупок: у income не входять, expenses на "
+            "них не зменшено; net = income + refunds - expenses. recurring — "
             "стан на сьогодні, не лише за місяць. possibleOwnTransfers пораховані як "
             "витрати/надходження: попроси користувача підтвердити."
         ),
@@ -488,7 +491,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         title="Фінансовий підсумок місяця",
         description=(
             "Один виклик замість кількох: підсумок місяця за Києвом із локального "
-            "кешу — надходження (разом із поверненнями), витрати, net, частка "
+            "кешу — надходження, повернення, витрати, net, частка "
             "заощаджень, топ-категорії, порівняння із середнім за 3 попередні "
             "місяці, нетипові платежі, регулярні платежі та повнота даних "
             "(data.warnings). Суми в гривнях, власні перекази не враховуються. "
