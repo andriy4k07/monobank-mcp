@@ -65,10 +65,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         accounts: Annotated[str, Field(description=(
             "'all' (по замовчуванню) або id рахунків через кому"
         ))] = "all",
-        since: Annotated[str | None, Field(description=(
-            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди"
+        since: Annotated[str | int | None, Field(description=(
+            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди/мілісекунди"
         ))] = None,
-        until: Annotated[str | None, Field(description=(
+        until: Annotated[str | int | None, Field(description=(
             "Кінець періоду (включно)"
         ))] = None,
         direction: Annotated[Literal["all", "income", "expense"], Field(description=(

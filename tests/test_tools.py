@@ -175,6 +175,67 @@ async def test_statement_rejects_bad_dates(tmp_path):
         )
 
 
+# -------------------------------------------------- дати: int/мс замість рядка
+
+
+def test_parse_bound_accepts_int_and_milliseconds():
+    """Регресія логу 'rejected arguments [from_date, to_date] ×2': парсер
+    приймає чисті unix-числа, а ≥10^11 — як мілісекунди (monobank віддає і так)."""
+    assert parse_bound(NOW, "since", NOW) == NOW
+    assert parse_bound(str(NOW), "until", NOW) == NOW
+    assert parse_bound(NOW * 1000, "to_date", NOW) == NOW
+    assert parse_bound(str(NOW * 1000), "until", NOW) == NOW
+
+
+async def test_statement_int_and_iso_give_the_same_request(tmp_path):
+    server = build(tmp_path)
+    int_args = {
+        "account": "acct-uah-01",
+        "from_date": NOW - 25 * DAY, "to_date": NOW,
+    }
+    iso_args = {
+        "account": "acct-uah-01",
+        # NOW = 2025-12-17T19:33:20Z (conftest), тож ISO-варіант — той самий мить
+        "from_date": "2025-11-22T19:33:20+00:00",
+        "to_date": "2025-12-17T19:33:20+00:00",
+    }
+    ms_args = {
+        "account": "acct-uah-01",
+        "from_date": (NOW - 25 * DAY) * 1000, "to_date": NOW * 1000,
+    }
+    by_int = await call_tool(server, "get_statement", int_args)
+    assert await call_tool(server, "get_statement", iso_args) == by_int
+    assert await call_tool(server, "get_statement", ms_args) == by_int
+    assert by_int["from"] == NOW - 25 * DAY and by_int["to"] == NOW
+
+
+async def test_analyze_and_crawl_accept_int_dates(tmp_path):
+    server, _ = await seed(tmp_path)
+    by_int = await call_tool(
+        server, "analyze_spending", {"since": NOW - 2 * DAY, "until": NOW}
+    )
+    by_str = await call_tool(
+        server, "analyze_spending", {"since": str(NOW - 2 * DAY), "until": str(NOW)}
+    )
+    assert by_int == by_str
+
+
+async def test_date_params_schema_admits_integers(tmp_path):
+    """Схема MCP не повинна відхиляти чисті int (live-лог ×2 rejected)."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    expected = {
+        "get_statement": ("from_date", "to_date"),
+        "crawl_transactions": ("since", "until"),
+        "analyze_spending": ("since", "until"),
+        "read_cache": ("since", "until"),
+        "analyze_counterparties": ("since", "until"),
+    }
+    for name, params in expected.items():
+        for param in params:
+            schema = json.dumps(tools[name].input_schema["properties"][param])
+            assert "integer" in schema, (name, param, schema)
+
+
 # --------------------------------------------------------- get_currency_rates
 
 

@@ -55,11 +55,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "'all' (по замовчуванню) або ідентифікатори рахунків через кому "
             "з get_client_info"
         ))] = "all",
-        since: Annotated[str | None, Field(description=(
-            "Найдавніша дата історії: YYYY-MM-DD, ISO 8601 або unix-секунди. "
-            "Без значення — вся історія вперше, далі лише нове"
+        since: Annotated[str | int | None, Field(description=(
+            "Найдавніша дата історії: YYYY-MM-DD, ISO 8601 або unix-секунди/"
+            "мілісекунди. Без значення — вся історія вперше, далі лише нове"
         ))] = None,
-        until: Annotated[str | None, Field(description=(
+        until: Annotated[str | int | None, Field(description=(
             "Верхня межа періоду (по замовчуванню — зараз)"
         ))] = None,
         full: Annotated[bool, Field(description=(

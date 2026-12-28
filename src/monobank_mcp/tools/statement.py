@@ -51,12 +51,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         account: Annotated[str, Field(description=(
             "Ідентифікатор рахунку з get_client_info (поле id)"
         ))],
-        from_date: Annotated[str, Field(description=(
-            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди"
+        from_date: Annotated[str | int, Field(description=(
+            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди/мілісекунди"
         ))],
-        to_date: Annotated[str, Field(description=(
+        to_date: Annotated[str | int, Field(description=(
             "Кінець періоду: YYYY-MM-DD (доба включно), ISO 8601 або "
-            "unix-секунди"
+            "unix-секунди/мілісекунди"
         ))],
     ) -> str:
         now_ts = int(client.now())
