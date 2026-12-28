@@ -14,7 +14,7 @@ from pydantic import Field
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
-from monobank_mcp.ledger import Entry, load_entries
+from monobank_mcp.ledger import Entry, is_refund, load_entries
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import (
     KYIV, Rates, bank_json, convert_to, load_rates, parse_period, to_units,
@@ -45,6 +45,7 @@ def spending(
 ) -> dict:
     total_in = 0
     total_out = 0
+    refunds = 0
     groups: dict[str, dict] = defaultdict(
         lambda: {"sum": 0, "count": 0}
     )
@@ -68,6 +69,7 @@ def spending(
         estimated += rates.is_estimate(ts, entry.currency, currency)
         if value > 0:
             total_in += value
+            refunds += value if is_refund(entry.record) else 0
         elif value < 0:
             total_out += value
             key = group_key(entry, group_by)
@@ -90,6 +92,7 @@ def spending(
             "totalOut": to_units(total_out),
             "net": to_units(total_in + total_out),
         },
+        "refunds": to_units(refunds),
         "groupBy": group_by,
         "top": [
             {
@@ -101,7 +104,7 @@ def spending(
         ],
         "note": (
             "totalOut — від'ємна сума витрат; sum у групах теж від'ємні. "
-            "Повернення теж входять у totalIn. possibleOwnTransfers > 0: сумнівні "
+            "Повернення й скасування покупок (refunds) теж входять у totalIn. possibleOwnTransfers > 0: сумнівні "
             "перекази між своїми (transferMatch='possible' у read_cache) пораховані "
             "як витрати/надходження — попроси користувача підтвердити. "
             "Власні перекази впізнаються, "

@@ -134,7 +134,7 @@ Parameters: [docs/tools-reference.md](docs/tools-reference.md).
 - Foreign currency is converted at the National Bank of Ukraine rate for the transaction date, so past totals stay stable. They can differ slightly from the monobank app, which uses its own rate. If a daily rate is missing, the latest monobank rate is used and the response says so.
 - Transfers between your own accounts are excluded from spending when both sides are in the cache or the counterparty IBAN is yours. Uncertain matches are marked `possible` and still counted.
 - The first crawl stops after 12 empty windows in a row, about a year. If an account was idle for longer, call `crawl_transactions` once with `since` and `full=true`.
-- `income` includes refunds.
+- Refunds and cancelled purchases are reported separately as `refunds`: they are not part of `income`, and `expenses` are not reduced by them.
 
 ## Configuration
 
