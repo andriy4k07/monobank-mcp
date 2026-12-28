@@ -29,11 +29,11 @@ CURRENCY_ALPHA = {
     980: "UAH",
     840: "USD",
     978: "EUR",
-    650: "PLN",
+    985: "PLN",
     356: "INR",
     949: "TRY",
     826: "GBP",
-    972: "UZS",
+    860: "UZS",
 }
 
 

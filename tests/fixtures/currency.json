@@ -14,7 +14,7 @@
     "rateSell": 48.4
   },
   {
-    "currencyCodeA": 650,
+    "currencyCodeA": 985,
     "currencyCodeB": 980,
     "date": 1766000000,
     "rateBuy": 11.2,
@@ -41,7 +41,7 @@
     "rateCross": 52.1
   },
   {
-    "currencyCodeA": 972,
+    "currencyCodeA": 860,
     "currencyCodeB": 980,
     "date": 1766000000,
     "rateBuy": 0.31,
