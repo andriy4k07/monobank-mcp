@@ -130,6 +130,21 @@ async def test_crawl_full_page_in_one_second_is_flagged(tmp_path):
     assert "old" in ids(store)
 
 
+async def test_crawl_full_page_on_window_floor_is_flagged_truncated(tmp_path):
+    """Регресія F1: 600 записів в одну секунду рівно на нижній межі вікна frm
+    розривали гортання без possiblyTruncated — coverage мовчки закривав діру
+    з втраченим хвостом (проба confirm2/probe_f1.py)."""
+    since = NOW - 70 * DAY
+    store = CacheStore(str(tmp_path))
+    result = await crawl(
+        FakeBank([tx(f"e{i}", since) for i in range(600)]), store, since_ts=since
+    )
+    assert result["possiblyTruncated"] is True
+    assert len(store.load_account("acct")) == 500  # фізично загублені…
+    # …але вікна без хвоста coverage не закриває: наступний crawl спробує знову.
+    assert not any(f <= since < t for f, t in store.coverage("acct"))
+
+
 async def test_crawl_replaces_settled_hold_and_drops_reversed(tmp_path):
     store = CacheStore(str(tmp_path))
     since = NOW - 5 * DAY

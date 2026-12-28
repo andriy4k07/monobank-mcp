@@ -391,6 +391,18 @@ async def test_crawl_unknown_account_rejected(tmp_path):
     assert "acct-нет" in str(excinfo.value)
 
 
+async def test_crawl_since_after_until_rejected(tmp_path):
+    """F12: since > until — зрозуміла ToolError замість мовчазного порогу краулу."""
+    server = build(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server, "crawl_transactions",
+            {"since": str(NOW - DAY), "until": str(NOW - 10 * DAY)},
+        )
+    message = str(excinfo.value).lower()
+    assert "since" in message and "until" in message
+
+
 async def test_crawl_full_wires_full_empty_stop(tmp_path):
     """full без since зупиняється на стелі MONOBANK_FULL_EMPTY_STOP (wiring
     cfg -> crawl_account), а не мелє вікна до 2017-го."""

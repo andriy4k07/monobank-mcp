@@ -12,6 +12,7 @@ from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import find_own_transfers, is_refund
 from monobank_mcp.server import create_server
 from monobank_mcp.tools.common import KYIV, convert_to, rate_lookup, to_units
+from monobank_mcp.tools.insights import _period_of
 
 from conftest import DAY, NOW, call_tool, make_client, make_config
 
@@ -151,7 +152,20 @@ async def test_counterparties(store, server):
     assert data["totalCounterparties"] == 1
 
 
-# ---------------------------------------------------------------- підписки
+# ----------------------------------------------------------------- підписки
+
+
+def test_period_of_survives_one_skipped_payment():
+    """F8: код обіцяв «один пропуск не заважає», але на коротких серіях
+    (2–3 інтервали) один поганий проміжок зривав всю підписку
+    (проба confirm2/probe_f8.py)."""
+    t = 1700000000
+    assert _period_of([t, t + 30 * DAY, t + 90 * DAY]) == "monthly"
+    assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY]) == "monthly"
+    assert _period_of([t, t + 365 * DAY, t + 1095 * DAY]) == "yearly"
+    # Два пропуски — уже не графік.
+    assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY,
+                       t + 180 * DAY]) is None
 
 
 async def test_recurring(store, server):
@@ -398,9 +412,26 @@ async def test_conversion_uses_rate_of_transaction_day(store, server):
     (50, "Поповнення готівкою", 6011, False),
     (50, "Виграш", 7995, False),
     (50, "Невідомо", None, False),
+    # F6: банк дає лише цілі MCC; сміття в полі — не повернення й не падіння.
+    (50, "Rozetka", "5411", False),
+    (50, "Rozetka", True, False),
+    (50, "Rozetka", 5411.0, False),
 ])
 def test_is_refund(amount, description, mcc, expected):
     assert is_refund({"amount": amount, "description": description, "mcc": mcc}) is expected
+
+
+async def test_garbage_mcc_does_not_break_analytics(store, server):
+    """F6: зарахування з mcc="5411" (рядок) валіло analyze_spending і
+    get_financial_summary TypeError-ом у is_refund (проба confirm2/probe_f6.py)."""
+    store.add_records("card", [{
+        "id": "g1", "time": NOW, "amount": 150000, "mcc": "5411",
+        "description": "Rozetka",
+    }])
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalIn"] == 1500
+    data = await call_tool(server, "get_financial_summary")
+    assert (data["income"], data["refunds"]) == (1500, 0)
 
 
 async def test_summary_separates_refunds_from_income(store, server):

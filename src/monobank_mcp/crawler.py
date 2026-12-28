@@ -68,7 +68,10 @@ async def _fetch_window(
             truncated = True
             oldest -= 1
         if oldest <= frm:
-            break
+            # Повна сторінка закінчилася на нижній межі вікна: решту записів
+            # того ж часу гортання не дочитає — без позначки coverage мовчки
+            # закривав би діру з втраченим хвостом (F1).
+            return items, True
         to = oldest
         page = await client.get_statement(account, frm, to)
         items.extend(page)
