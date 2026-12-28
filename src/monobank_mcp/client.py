@@ -4,8 +4,8 @@
 - спільний token bucket: не більше одного запиту на MONOBANK_REQUEST_INTERVAL
   секунд (API відповідає 429 при сплесках частіше ~2-3 запитів/с);
 - липкі 429: після STICKY_429_TRIP_COUNT поспіль 429 крок bucket подвоюється
-  (кап 10 с), а фінальний RATE_LIMITED вмикає глобальний cooldown 300 с для
-  усіх запитів процесу;
+  (кап 10 с), а фінальний RATE_LIMITED вмикає глобальний cooldown 300 с;
+- bucket і cooldown спільні для всіх процесів з одним MONOBANK_CACHE_DIR;
 - експоненційний backoff із джиттером на 429/5xx з урахуванням Retry-After,
   максимум MAX_ATTEMPTS спроб;
 - SafeError ніколи не відлунює тіло відповіді сервера і не містить токена;
@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import time
 
 import certifi
@@ -60,30 +61,10 @@ _PUBLIC_PATHS = frozenset({"/bank/currency"})
 # інтервал; стеля подвоєнь — ADAPTIVE_INTERVAL_CAP секунд.
 STICKY_429_TRIP_COUNT = 2
 ADAPTIVE_INTERVAL_CAP = 10.0
-# Після системної 429 (фінальний RATE_LIMITED) усі клієнти процесу мовчать
+# Після системної 429 (фінальний RATE_LIMITED) усі процеси з цим кешем мовчать
 # ще RATE_LIMIT_COOLDOWN_SECONDS — «добити» квоту повторним стартом через
 # 10 хвилин live-прогон підтвердив липкість ліміту.
 RATE_LIMIT_COOLDOWN_SECONDS = 300.0
-_rate_limit_cooldown_until = 0.0  # unix-час, ін'єктований now() клієнта
-
-
-def rate_limit_cooldown_remaining(now_ts: float) -> float:
-    """Секунди, що лишилися до зняття глобального cooldown після 429."""
-    return max(0.0, _rate_limit_cooldown_until - now_ts)
-
-
-def arm_rate_limit_cooldown(now_ts: float) -> None:
-    """Подовжує глобальне «мовчання» після системної 429 (кап 300 с)."""
-    global _rate_limit_cooldown_until
-    _rate_limit_cooldown_until = max(
-        _rate_limit_cooldown_until, now_ts + RATE_LIMIT_COOLDOWN_SECONDS
-    )
-
-
-def reset_rate_limit_cooldown() -> None:
-    """Знімає cooldown (тести стартують з чистого стану)."""
-    global _rate_limit_cooldown_until
-    _rate_limit_cooldown_until = 0.0
 
 
 class SafeError(Exception):
@@ -125,12 +106,17 @@ def _request_context(path: str) -> str:
 
 
 class _TokenBucket:
-    """Роздільник запитів: між двома вихідними запитами >= interval секунд."""
+    """Роздільник запитів: між двома вихідними запитами >= interval секунд.
 
-    def __init__(self, interval: float, now, sleep) -> None:
+    Час наступного дозволеного запиту лежить у файлі SQLite, спільному для
+    сервера й `monobank-mcp sync`: квота банку одна на токен.
+    """
+
+    def __init__(self, interval: float, now, sleep, path: str) -> None:
         self._interval = max(0.0, float(interval))
         self._now = now
         self._sleep = sleep
+        self._path = path
         self._lock = asyncio.Lock()
         self._next_allowed = 0.0
 
@@ -148,14 +134,46 @@ class _TokenBucket:
         base = self._interval if self._interval > 0 else 1.0
         self._interval = max(self._interval, min(cap, base * factor))
 
+    def _reserve(self, step: float) -> float:
+        """Займає найближчий вільний слот і відсуває наступний на step секунд."""
+        now = self._now()
+        db = None
+        try:
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            db = sqlite3.connect(self._path, timeout=1, isolation_level=None)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS quota (next_allowed REAL NOT NULL)")
+            row = db.execute("SELECT MAX(next_allowed) FROM quota").fetchone()
+            target = self._slot(now, row[0] or 0.0)
+            db.execute("DELETE FROM quota")
+            db.execute("INSERT INTO quota VALUES (?)", (target + step,))
+            db.execute("COMMIT")
+        except (sqlite3.Error, OSError) as exc:
+            # Без спільного файла працюємо далі з лімітом у межах процесу.
+            logger.warning("shared request quota unavailable: %s", type(exc).__name__)
+            target = self._slot(now, 0.0)
+        finally:
+            if db is not None:
+                db.close()
+        self._next_allowed = target + step
+        return target
+
+    def _slot(self, now: float, shared: float) -> float:
+        # Стеля — на випадок, якщо системний годинник перевели назад.
+        latest = now + RATE_LIMIT_COOLDOWN_SECONDS
+        return min(max(shared, self._next_allowed, now), latest)
+
+    def cool_down(self) -> None:
+        """Глобальне мовчання після системної 429, спільне для всіх процесів."""
+        self._reserve(RATE_LIMIT_COOLDOWN_SECONDS)
+
     async def acquire(self) -> None:
         async with self._lock:
-            now = self._now()
-            target = max(self._next_allowed, now)
-            wait = target - now
+            wait = self._reserve(self._interval) - self._now()
             if wait > 0:
+                if wait > ADAPTIVE_INTERVAL_CAP:
+                    logger.warning("waiting %.1f s for the shared request quota", wait)
                 await self._sleep(wait)
-            self._next_allowed = target + self._interval
 
 
 class MonobankClient:
@@ -182,7 +200,10 @@ class MonobankClient:
         self._sleep = sleep if sleep is not None else asyncio.sleep
         self._now = now if now is not None else time.time
         self._rng = rng if rng is not None else random.Random()
-        self._bucket = _TokenBucket(config.request_interval, self._now, self._sleep)
+        self._bucket = _TokenBucket(
+            config.request_interval, self._now, self._sleep,
+            os.path.join(config.cache_dir, "quota.sqlite3"),
+        )
         # Лічильник поспіль 429 для адаптивного темпу (липові 429).
         self._rate_limit_run = 0
         # id рахунку/банки -> запис з останнього client-info цього процесу.
@@ -245,15 +266,6 @@ class MonobankClient:
                 "(або MONOBANK_API_KEY_FILE).",
             )
         assert self._http is not None
-        # Глобальне мовчання після системної 429: наступний запит будь-якого
-        # клієнта процесу чекає, доки «штрафний» час мине (детерміновано
-        # через ін'єктовані now/sleep).
-        cooldown = rate_limit_cooldown_remaining(self._now())
-        if cooldown > 0:
-            logger.warning(
-                "global 429 cooldown: waiting %.1f s before next request", cooldown
-            )
-            await self._sleep(cooldown)
         headers = {} if public else {"X-" "Token": token}
         ctx = _request_context(path)
         for attempt in range(self.MAX_ATTEMPTS):
@@ -342,9 +354,8 @@ class MonobankClient:
                         )
                 if attempt == self.MAX_ATTEMPTS - 1:
                     if status == 429:
-                        # Системна 429: процес більше не стріляє — решта
-                        # запитів почекатиме глобальний cooldown.
-                        arm_rate_limit_cooldown(self._now())
+                        # Системна 429: решта запитів почекатиме глобальний cooldown.
+                        self._bucket.cool_down()
                         logger.warning(
                             "systemic 429 after %d attempts: %s — global "
                             "cooldown armed for %.0f s",

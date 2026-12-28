@@ -9,7 +9,7 @@ import os
 import httpx
 import pytest
 
-from monobank_mcp.client import MonobankClient, SafeError, rate_limit_cooldown_remaining
+from monobank_mcp.client import MonobankClient, SafeError
 
 from conftest import DAY, NOW, FakeClock, make_client, make_config
 
@@ -353,7 +353,42 @@ async def test_successful_429_recovery_leaves_no_cooldown(tmp_path):
     handler, _ = handler_for((429, None, {"Retry-After": "1"}), (200, [], {}))
     client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
     assert await client.get_currency_rates() == []
-    assert rate_limit_cooldown_remaining(clock.now()) == 0.0
+    assert await client.get_currency_rates() == []
+    assert max(clock.sleeps) < 300
+    await client.aclose()
+
+
+async def test_request_quota_is_shared_between_processes(tmp_path):
+    """Сервер і sync — різні клієнти з одним кешем: слоти не збігаються."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 5.0
+    clock = FakeClock()
+    handler, _ = handler_for((200, [], {}))
+    for _ in range(3):
+        client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+        await client.get_currency_rates()
+        await client.aclose()
+    assert clock.sleeps == [5.0, 5.0]
+    # Годинник перевели назад на добу: чекаємо не довше за cooldown.
+    clock.t -= DAY
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    await client.get_currency_rates()
+    assert clock.sleeps[-1] == 300.0
+    await client.aclose()
+
+
+async def test_broken_quota_file_keeps_process_limit(tmp_path):
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 5.0
+    os.makedirs(cfg.cache_dir)
+    with open(os.path.join(cfg.cache_dir, "quota.sqlite3"), "w", encoding="utf-8") as f:
+        f.write("not a database" * 100)
+    clock = FakeClock()
+    handler, calls = handler_for((200, [], {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    await client.get_currency_rates()
+    await client.get_currency_rates()
+    assert len(calls) == 2 and clock.sleeps == [5.0]
     await client.aclose()
 
 
