@@ -205,6 +205,21 @@ async def test_statement_foreign_account_not_found_without_statement_call(
     # Валідний формат, але невідомий id — не INVALID_ACCOUNT, а саме NOT_FOUND.
 
 
+async def test_statement_account_missing_from_cache_is_not_rejected(tmp_path):
+    """Після рестарту client-info ще не читали, а в кеші є лише інший рахунок:
+    новий власний рахунок не можна відхиляти як чужий."""
+    cfg = make_config(tmp_path)
+    CacheStore(cfg.cache_dir).mark_crawled(
+        "acct-other", stop_reason="empty_stop", synced_to=NOW
+    )
+    server = create_server(cfg, client=make_client(cfg, FakeClock()))
+    data = await call_tool(server, "get_statement", {
+        "account": "acct-uah-01",
+        "from_date": str(NOW - 2 * DAY), "to_date": str(NOW),
+    })
+    assert data["count"] > 0
+
+
 async def test_statement_rejects_over_31_days(tmp_path):
     server = build(tmp_path)
     with pytest.raises(ToolError) as excinfo:

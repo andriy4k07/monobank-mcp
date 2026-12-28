@@ -85,12 +85,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         # D-3: банк на неіснуючий accountId відповідає 400, а не 404 (гілка
         # NOT_FOUND у client.py для рахунків мертва). Ловимо чужий рахунок тут,
         # як це робить crawl_transactions («Рахунки не знайдені в client-info»).
-        # Нещодавні рахунки беремо з client-info цього процесу та з кеша; якщо
-        # ще нічого не відомо — неперевірений запит іде до банку, а 400 вже
-        # називає обидві причини (період і рахунок).
+        # Лише якщо client-info вже читали в цьому процесі: у кеші нового рахунку
+        # може ще не бути. Інакше запит іде до банку, а 400 називає обидві
+        # причини (період і рахунок).
         if ACCOUNT_ID_RE.match(account or ""):
-            known = set(client.known_accounts) | set(store.iter_accounts())
-            if known and account not in known:
+            known = client.known_accounts
+            if known and account not in known and account not in store.iter_accounts():
                 raise ToolError(
                     "[NOT_FOUND] Рахунка немає серед ваших (id не знайдено в "
                     "client-info): " + account + ". Виклич get_client_info та "
