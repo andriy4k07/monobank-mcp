@@ -15,7 +15,7 @@ from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
 from monobank_mcp.ledger import load_entries
 from monobank_mcp.tools.common import (
-    parse_mcc_filter, parse_period, rate_lookup, split_csv, to_json,
+    bank_json, parse_mcc_filter, parse_period, rate_lookup, split_csv, to_json,
     project_transaction,
 )
 
@@ -37,6 +37,25 @@ def _select_accounts(store: CacheStore, accounts: str) -> list[str]:
     return requested
 
 
+def account_status(store: CacheStore, now_ts: int) -> dict[str, dict]:
+    """store.stats() з віком останнього crawl та ознакою stale (старше доби)."""
+    accounts = {}
+    for account, entry in store.stats().items():
+        last_crawl = entry.get("lastCrawl")
+        age = None
+        if last_crawl:
+            try:
+                age = now_ts - int(datetime.fromisoformat(last_crawl).timestamp())
+            except ValueError:
+                age = None
+        accounts[account] = {
+            **entry,
+            "lastCrawlAgeSeconds": age,
+            "stale": None if age is None else age > 86400,
+        }
+    return accounts
+
+
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     @mcp.tool(
         name="read_cache",
@@ -51,7 +70,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "(копійки валюти рахунку), amount (одиниці валюти) та amountUah з "
             "amountUnit='UAH' (гривні за останнім кешованим курсом "
             "get_currency_rates; без знімка — None), category (з урахуванням "
-            "власних правил) та ownTransfer (переказ між своїми рахунками). Каталог кешу — "
+            "власних правил), ownTransfer (переказ між своїми рахунками) та transferMatch "
+            "('iban', 'pair', 'possible' — сумнівний, не виключається, або None). Каталог кешу — "
             "MONOBANK_CACHE_DIR."
         ),
         annotations=ToolAnnotations(
@@ -114,6 +134,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 record, entry.account, entry.currency, lookup, entry.category
             )
             row["ownTransfer"] = entry.own_transfer
+            row["transferMatch"] = entry.transfer
             rows.append(row)
 
         if sort == "time":
@@ -128,7 +149,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 reverse=True,
             )
         total = len(rows)
-        return to_json({
+        return bank_json({
             "count": min(total, limit),
             "totalMatched": total,
             "rows": rows[:limit],
@@ -143,7 +164,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "час останнього crawl_transactions, stopReason ('error:<code>' — "
             "краул обірвався, рахунок неповний, повтори crawl_transactions) "
             "та syncedTo (до якого моменту вся "
-            "історія завантажена; null — ще не вся) та ознаку "
+            "історія завантажена; null — ще не вся; прогалини не враховує), "
+            "gaps (проміжки всередині історії, які банк не підтвердив; повторний "
+            "crawl_transactions пробує їх знову) та ознаку "
             "застарівання (старше 24 годин — stale, свіжий день — fresh). "
             "Використовуй перед read_cache/analyze_spending, щоб зрозуміти, чи "
             "варто спочатку оновити історію через crawl_transactions."
@@ -157,22 +180,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     )
     async def cache_status() -> str:
         store = CacheStore(config.cache_dir)
-        stats = store.stats()
-        now_ts = int(client.now())
-        stale_after = 86400
-        accounts = {}
-        for account, entry in stats.items():
-            last_crawl = entry.get("lastCrawl")
-            age = None
-            if last_crawl:
-                try:
-                    age = now_ts - int(datetime.fromisoformat(last_crawl).timestamp())
-                except ValueError:
-                    age = None
-            merged = dict(entry)
-            merged["lastCrawlAgeSeconds"] = age
-            merged["stale"] = None if age is None else age > stale_after
-            accounts[account] = merged
+        accounts = account_status(store, int(client.now()))
         return to_json({
             "cacheDir": store.cache_dir,
             "exportDir": config.export_dir,

@@ -61,7 +61,7 @@
 
 ## Суми та поля
 
-- Усі грошові поля — **цілі в мінімальних одиницях валюти** (копійки/центах): `balance`, `amount`, `operationAmount`, `commissionRate`, `cashbackAmount`, `creditLimit`, `goal`. Сервер конвертує в одиниці валюти, сире значення залишає у `*_minor`.
+- Усі грошові поля — **цілі в мінімальних одиницях валюти** (копійки/центах): `balance`, `amount`, `operationAmount`, `commissionRate`, `cashbackAmount`, `creditLimit`, `goal`. Сервер конвертує в одиниці валюти, сире значення залишає у `*Minor`.
 - `commissionRate` попри назву — абсолютна сума комісії, не відсоток.
 - `currencyCode` — ISO 4217: `980` UAH, `840` USD, `978` EUR.
 - `hold: true` — авторизаційне утримання, операція ще не завершена.

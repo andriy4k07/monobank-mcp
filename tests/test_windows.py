@@ -245,7 +245,7 @@ async def test_crawl_survives_400_and_stops_at_data_floor(tmp_path):
     result = await crawl(bank, store, full=True)
     assert ids(store) == {"a", "b"}  # усе, що є над floor, докраулене
     assert result["stopReason"] == "reached_data_floor"
-    assert result["possiblyTruncated"] is True
+    assert "possiblyTruncated" not in result  # відмова — не обрізана сторінка
     rejected = result["rejectedRanges"]
     assert rejected, "відбиті діапазони мають бути зафіксовані"
     assert all(r["dateFrom"] >= HISTORY_FLOOR_TS for r in rejected)
@@ -313,7 +313,7 @@ def test_legacy_json_cache_is_imported_once(tmp_path):
     assert store.load_currency_rates() == [{"currencyCodeA": 840}]
     assert store.synced_to("acct") is None  # старий кеш міг мати пропуски
     # Повторно не імпортується, а файли користувача лишаються на місці.
-    store.add_records("acct", [], window=(NOW - 10, NOW + 10))
+    store.add_records("acct", [], confirmed=[(NOW - 10, NOW + 10)])
     assert ids(CacheStore(str(tmp_path))) == {"a"}
     assert (accounts / "acct.json").exists()
 
@@ -322,7 +322,7 @@ def test_failed_write_rolls_back(tmp_path):
     store = CacheStore(str(tmp_path))
     store.add_records("acct", [tx("h", NOW, hold=True)])
     with pytest.raises(TypeError):
-        store.add_records("acct", [tx("x", NOW, bad=object())], window=(NOW - 9, NOW + 9))
+        store.add_records("acct", [tx("x", NOW, bad=object())], confirmed=[(NOW - 9, NOW + 9)])
     assert ids(store) == {"h"}
 
 

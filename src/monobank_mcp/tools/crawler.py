@@ -22,6 +22,98 @@ _SYSTEMIC_ERRORS = frozenset(
 )
 
 
+async def crawl_accounts(
+    client: MonobankClient,
+    config: Config,
+    accounts: str = "all",
+    since_ts: int | None = None,
+    until_ts: int | None = None,
+    full: bool = False,
+) -> dict:
+    """Тіло crawl_transactions — спільне для інструмента й `monobank-mcp sync`."""
+    now_ts = int(client.now())
+    try:
+        info = await client.get_client_info()
+    except SafeError as exc:
+        raise ToolError(str(exc)) from None
+
+    all_ids = [
+        entry["id"]
+        for group in ("accounts", "jars")
+        for entry in info.get(group) or []
+        if isinstance(entry, dict)
+        and entry.get("id")
+    ]
+    if accounts.strip().lower() in ("", "all"):
+        targets = all_ids
+    else:
+        requested = split_csv(accounts)
+        unknown = [a for a in requested if a not in all_ids]
+        if unknown:
+            raise ToolError(
+                "Рахунки не знайдені в client-info: "
+                + ", ".join(unknown)
+                + ". Виклич get_client_info та візьми звідти поле id."
+            )
+        targets = requested
+    if not targets:
+        raise ToolError("Немає рахунків для завантаження")
+
+    store = CacheStore(config.cache_dir)
+    results = []
+    for index, account in enumerate(targets):
+        # Реквізити — до crawl: обірваний crawl теж лишає записи в кеші.
+        entry = client.known_accounts[account]
+        store.set_account(
+            account, currency=entry.get("currencyCode"), iban=entry.get("iban")
+        )
+        try:
+            results.append(await crawl_account(
+                client,
+                store,
+                account,
+                now_ts=now_ts,
+                since_ts=since_ts,
+                until_ts=until_ts,
+                full=full,
+                empty_stop=config.empty_stop,
+                page_limit=config.page_limit,
+                full_empty_limit=config.full_empty_stop,
+            ))
+        except SafeError as exc:
+            # Незавершений акаунт не повинен виглядати завершеним:
+            # lastCrawl + stopReason='error:<code>' у сховищі, partial у
+            # результаті (інакше cache_status показує лише count/newest/
+            # oldest — як у live-лозі загиблі UAH-рахунки).
+            store.mark_crawled(account, stop_reason=f"error:{exc.code}", synced_to=None)
+            results.append({
+                "account": account, "error": str(exc), "partial": True,
+            })
+            if exc.code in _SYSTEMIC_ERRORS:
+                results.extend(
+                    {"account": a, "error": "[SKIPPED] Не завантажувався через "
+                                            "попередню помилку."}
+                    for a in targets[index + 1:]
+                )
+                break
+    return {
+        "accounts": results,
+        "cacheDir": config.cache_dir,
+        "pageLimit": config.page_limit,
+        "note": (
+            "stopReason: empty_stop — ліміт порожніх вікон, "
+            "reached_since — досягнуто 'since', "
+            "incremental — дочитано нове поверх повної історії, "
+            "reached_history_start — досягнуто 2017 року, "
+            "reached_data_floor — старіші вікна відхилені банком (400): "
+            "глибше даних немає; відбиті діапазони — у rejectedRanges. "
+            "partial/error — рахунок завантажено не повністю (у кеші — "
+            "лише вже отримані вікна, stopReason='error:<code>'); "
+            "виклич crawl повторно для таких рахунків."
+        ),
+    }
+
+
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     @mcp.tool(
         name="crawl_transactions",
@@ -31,9 +123,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "31 доба (ліміт API), автоматично дочитуючи повні сторінки (500 "
             "записів). Записи оновлюються за id (холд замінюється проведеною "
             "операцією), checkpoint зберігається на диск після кожного вікна. "
+            "Повторний виклик після обриву чи таймауту продовжує з місця "
+            "зупинки й добирає пропуски; що лишилося — cache_status.gaps. "
             "Зупинка: MONOBANK_EMPTY_STOP (по замовчуванню 12) послідовних "
             "порожніх вікон на акаунт або досягнення 'since'. Перший виклик "
-            "без since читає всю історію, наступні — лише нове (з перекриттям "
+            "без since читає всю історію, наступні — лише нове й пропуски (з перекриттям "
             "30 діб для холдів), тож виклик для оновлення дешевий. accounts='all' — усі рахунки (з ФОП) та "
             "jars з get_client_info; або id через кому. full=true — перечитати "
             "всю історію заново, ігноруючи порожні вікна. Для тривалого "
@@ -80,83 +174,6 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         if until_ts is not None and until_ts > now_ts:
             until_ts = now_ts  # 'until' у майбутньому обрезаємо до зараз
 
-        try:
-            info = await client.get_client_info()
-        except SafeError as exc:
-            raise ToolError(str(exc)) from None
-
-        all_ids = [
-            entry["id"]
-            for group in ("accounts", "jars")
-            for entry in info.get(group) or []
-            if isinstance(entry, dict)
-            and entry.get("id")
-        ]
-        if accounts.strip().lower() in ("", "all"):
-            targets = all_ids
-        else:
-            requested = split_csv(accounts)
-            unknown = [a for a in requested if a not in all_ids]
-            if unknown:
-                raise ToolError(
-                    "Рахунки не знайдені в client-info: "
-                    + ", ".join(unknown)
-                    + ". Виклич get_client_info та візьми звідти поле id."
-                )
-            targets = requested
-        if not targets:
-            raise ToolError("Немає рахунків для завантаження")
-
-        store = CacheStore(config.cache_dir)
-        results = []
-        for index, account in enumerate(targets):
-            # Реквізити — до crawl: обірваний crawl теж лишає записи в кеші.
-            entry = client.known_accounts[account]
-            store.set_account(
-                account, currency=entry.get("currencyCode"), iban=entry.get("iban")
-            )
-            try:
-                results.append(await crawl_account(
-                    client,
-                    store,
-                    account,
-                    now_ts=now_ts,
-                    since_ts=since_ts,
-                    until_ts=until_ts,
-                    full=full,
-                    empty_stop=config.empty_stop,
-                    page_limit=config.page_limit,
-                    full_empty_limit=config.full_empty_stop,
-                ))
-            except SafeError as exc:
-                # Незавершений акаунт не повинен виглядати завершеним:
-                # lastCrawl + stopReason='error:<code>' у сховищі, partial у
-                # результаті (інакше cache_status показує лише count/newest/
-                # oldest — як у live-лозі загиблі UAH-рахунки).
-                store.mark_crawled(account, stop_reason=f"error:{exc.code}", synced_to=None)
-                results.append({
-                    "account": account, "error": str(exc), "partial": True,
-                })
-                if exc.code in _SYSTEMIC_ERRORS:
-                    results.extend(
-                        {"account": a, "error": "[SKIPPED] Не завантажувався через "
-                                                "попередню помилку."}
-                        for a in targets[index + 1:]
-                    )
-                    break
-        return to_json({
-            "accounts": results,
-            "cacheDir": config.cache_dir,
-            "pageLimit": config.page_limit,
-            "note": (
-                "stopReason: empty_stop — ліміт порожніх вікон, "
-                "reached_since — досягнуто 'since', "
-                "incremental — дочитано нове поверх повної історії, "
-                "reached_history_start — досягнуто 2017 року, "
-                "reached_data_floor — старіші вікна відхилені банком (400): "
-                "глибше даних немає; відбиті діапазони — у rejectedRanges. "
-                "partial/error — рахунок завантажено не повністю (у кеші — "
-                "лише вже отримані вікна, stopReason='error:<code>'); "
-                "виклич crawl повторно для таких рахунків."
-            ),
-        })
+        return to_json(await crawl_accounts(
+            client, config, accounts, since_ts, until_ts, full
+        ))
