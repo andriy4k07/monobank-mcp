@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -128,27 +128,110 @@ async def test_crawl_keeps_holds_outside_window(tmp_path):
     assert ids(store) == {"h"}
 
 
-async def test_crawl_checkpoints_to_disk(tmp_path):
+async def test_crawl_marks_account(tmp_path):
     store = CacheStore(str(tmp_path))
-    await crawl(FakeBank([tx("a", NOW - DAY)]), store, since_ts=NOW - 5 * DAY)
-    with open(os.path.join(str(tmp_path), "meta.json"), encoding="utf-8") as f:
-        meta = json.load(f)["accounts"]["acct"]
-    assert ids(store) == {"a"}
-    assert meta["count"] == 1
-    assert meta["stopReason"] == "reached_since"
-    assert meta["lastCrawl"]
+    await crawl(FakeBank([tx("a", NOW - DAY)]), store)
+    stats = store.stats()["acct"]
+    assert (stats["count"], stats["stopReason"]) == (1, "empty_stop")
+    assert stats["syncedTo"] == NOW
+    assert stats["lastCrawl"]
 
 
-def test_corrupted_cache_file_is_set_aside(tmp_path):
-    """Битий файл не затирається наступним записом, а лишається як .bad."""
+# ------------------------------------------------------ докачування нового
+
+
+async def test_second_crawl_reads_only_new(tmp_path):
     store = CacheStore(str(tmp_path))
-    store.add_records("acct", [tx("a", NOW)])
-    path = store.account_path("acct")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write('{"records": [')
-    assert store.load_account("acct") == []
-    store.add_records("acct", [tx("b", NOW)])
-    assert ids(store) == {"b"}
-    with open(f"{path}.bad", encoding="utf-8") as f:
-        assert f.read() == '{"records": ['
-    assert store.iter_accounts() == ["acct"]
+    await crawl(FakeBank([tx("a", NOW - 200 * DAY)]), store)
+    later = NOW + DAY
+    bank = FakeBank([
+        tx("a", NOW - 200 * DAY), tx("late", NOW - 10 * DAY), tx("new", NOW + 60),
+    ])
+    result = await crawl_account(
+        bank, store, "acct", now_ts=later, empty_stop=12, page_limit=500
+    )
+    assert result["stopReason"] == "incremental"
+    assert result["count"] == 2
+    assert bank.calls == [(NOW - 30 * DAY, later)]  # один запит
+    assert store.synced_to("acct") == later
+
+
+async def test_long_pause_is_filled_despite_empty_windows(tmp_path):
+    """empty_stop не діє на докачування: інакше між crawl'ами лишилась би діра."""
+    store = CacheStore(str(tmp_path))
+    store.mark_crawled("acct", stop_reason="empty_stop", synced_to=NOW - 200 * DAY)
+    bank = FakeBank([tx("mid", NOW - 199 * DAY)])
+    await crawl(bank, store, empty_stop=2)
+    assert ids(store) == {"mid"}
+
+
+async def test_partial_crawl_does_not_pretend_to_be_complete(tmp_path):
+    store = CacheStore(str(tmp_path))
+    # Лише частина історії: наступний crawl без since має прочитати все.
+    await crawl(FakeBank(), store, since_ts=NOW - 5 * DAY)
+    assert store.synced_to("acct") is None
+    # Повна історія до NOW-100d, потім окремий шматок: між ними діра.
+    store.mark_crawled("acct", stop_reason="empty_stop", synced_to=NOW - 100 * DAY)
+    await crawl(FakeBank(), store, since_ts=NOW - 5 * DAY)
+    assert store.synced_to("acct") == NOW - 100 * DAY
+    # Шматок, що перекриває вже завантажене, діри не лишає.
+    await crawl(FakeBank(), store, since_ts=NOW - 101 * DAY)
+    assert store.synced_to("acct") == NOW
+
+
+async def test_interrupted_crawl_is_not_marked_synced(tmp_path):
+    class Broken(FakeBank):
+        async def get_statement(self, account, from_ts, to_ts):
+            if self.calls:
+                raise RuntimeError("обрив")
+            return await super().get_statement(account, from_ts, to_ts)
+
+    store = CacheStore(str(tmp_path))
+    with pytest.raises(RuntimeError):
+        await crawl(Broken([tx("a", NOW - DAY)]), store)
+    assert ids(store) == {"a"}  # перше вікно збережено
+    assert store.synced_to("acct") is None
+
+
+# ----------------------------------------------------------------- сховище
+
+
+def test_legacy_json_cache_is_imported_once(tmp_path):
+    accounts = tmp_path / "accounts"
+    accounts.mkdir()
+    (accounts / "acct.json").write_text(json.dumps(
+        {"account": "acct", "records": [tx("a", NOW), tx("h", NOW - 1, hold=True)]}
+    ), encoding="utf-8")
+    (accounts / "broken.json").write_text("{", encoding="utf-8")
+    (tmp_path / "meta.json").write_text(json.dumps({"accounts": {"acct": {
+        "currencyCode": 840, "lastCrawl": "2026-12-01T00:00:00Z", "stopReason": "empty_stop",
+    }}}), encoding="utf-8")
+    (tmp_path / "currency-snapshot.json").write_text(
+        json.dumps({"fetchedAt": "x", "rates": [{"currencyCodeA": 840}]}), encoding="utf-8"
+    )
+    store = CacheStore(str(tmp_path))
+    assert ids(store) == {"a", "h"}
+    assert store.account_currency("acct") == 840
+    assert store.load_currency_rates() == [{"currencyCodeA": 840}]
+    assert store.synced_to("acct") is None  # старий кеш міг мати пропуски
+    # Повторно не імпортується, а файли користувача лишаються на місці.
+    store.add_records("acct", [], window=(NOW - 10, NOW + 10))
+    assert ids(CacheStore(str(tmp_path))) == {"a"}
+    assert (accounts / "acct.json").exists()
+
+
+def test_failed_write_rolls_back(tmp_path):
+    store = CacheStore(str(tmp_path))
+    store.add_records("acct", [tx("h", NOW, hold=True)])
+    with pytest.raises(TypeError):
+        store.add_records("acct", [tx("x", NOW, bad=object())], window=(NOW - 9, NOW + 9))
+    assert ids(store) == {"h"}
+
+
+def test_parallel_writers_do_not_lose_records(tmp_path):
+    def write(n):
+        CacheStore(str(tmp_path)).add_records("acct", [tx(f"t{n}", NOW + n)])
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(write, range(40)))
+    assert len(ids(CacheStore(str(tmp_path)))) == 40

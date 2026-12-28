@@ -32,11 +32,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "записів). Записи оновлюються за id (холд замінюється проведеною "
             "операцією), checkpoint зберігається на диск після кожного вікна. "
             "Зупинка: MONOBANK_EMPTY_STOP (по замовчуванню 12) послідовних "
-            "порожніх вікон на акаунт або досягнення 'since'. Для оновлення "
-            "вже завантаженої історії передавай since — без нього вона "
-            "читається заново. accounts='all' — усі рахунки (з ФОП) та "
-            "jars з get_client_info; або id через кому. full=true — крутити до "
-            "початку історії, ігноруючи порожні вікна. Повертає на акаунт "
+            "порожніх вікон на акаунт або досягнення 'since'. Перший виклик "
+            "без since читає всю історію, наступні — лише нове (з перекриттям "
+            "30 діб для холдів), тож виклик для оновлення дешевий. accounts='all' — усі рахунки (з ФОП) та "
+            "jars з get_client_info; або id через кому. full=true — перечитати "
+            "всю історію заново, ігноруючи порожні вікна. Повертає на акаунт "
             "{account, count, oldest, stopReason} або {account, error}. Після crawl читайте кеш "
             "через read_cache / analyze_spending — без мережі."
         ),
@@ -54,14 +54,14 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         ))] = "all",
         since: Annotated[str | None, Field(description=(
             "Найдавніша дата історії: YYYY-MM-DD, ISO 8601 або unix-секунди. "
-            "Без значення — крутити до початку історії/порожніх вікон"
+            "Без значення — вся історія вперше, далі лише нове"
         ))] = None,
         until: Annotated[str | None, Field(description=(
             "Верхня межа періоду (по замовчуванню — зараз)"
         ))] = None,
         full: Annotated[bool, Field(description=(
-            "True — не зупинятися на порожніх вікнах (MONOBANK_EMPTY_STOP), "
-            "читати до самого початку історії"
+            "True — перечитати все до самого початку історії, не зупиняючись "
+            "на порожніх вікнах (MONOBANK_EMPTY_STOP)"
         ))] = False,
     ) -> str:
         now_ts = int(client.now())
@@ -103,10 +103,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         store = CacheStore(config.cache_dir)
         results = []
         for index, account in enumerate(targets):
-            # Валюта — до crawl: обірваний crawl теж лишає записи в кеші.
-            currency = client.account_currencies.get(account)
-            if currency is not None:
-                store.set_account_currency(account, currency)
+            # Реквізити — до crawl: обірваний crawl теж лишає записи в кеші.
+            entry = client.known_accounts[account]
+            store.set_account(
+                account, currency=entry.get("currencyCode"), iban=entry.get("iban")
+            )
             try:
                 results.append(await crawl_account(
                     client,
@@ -135,6 +136,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "note": (
                 "stopReason: empty_stop — ліміт порожніх вікон, "
                 "reached_since — досягнуто 'since', "
+                "incremental — дочитано нове поверх повної історії, "
                 "reached_history_start — досягнуто 2017 року. error — рахунок "
                 "завантажено не повністю; уже отримані вікна збережено."
             ),

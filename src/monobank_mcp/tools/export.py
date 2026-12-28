@@ -17,13 +17,14 @@ from pydantic import Field
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
+from monobank_mcp.ledger import load_entries
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import project_transaction, rate_lookup, to_json
 
 CSV_COLUMNS = [
     "id", "account", "time", "timeIso", "description", "mcc", "category",
     "hold", "currencyCode", "operationCurrencyCode", "amountMinor", "amount",
-    "amountUah", "amountUnit",
+    "amountUah", "amountUnit", "ownTransfer",
 ]
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EXT_BY_FORMAT = {"csv": ".csv", "json": ".json"}
@@ -101,11 +102,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         store = CacheStore(config.cache_dir)
         lookup = rate_lookup(store.load_currency_rates())
         rows: list[dict] = []
-        for account in _select_accounts(store, accounts):
-            currency = store.account_currency(account)
-            for record in store.load_account(account):
-                if isinstance(record, dict):
-                    rows.append(project_transaction(record, account, currency, lookup))
+        for entry in load_entries(store, _select_accounts(store, accounts)):
+            row = project_transaction(
+                entry.record, entry.account, entry.currency, lookup, entry.category
+            )
+            row["ownTransfer"] = entry.own_transfer
+            rows.append(row)
         rows.sort(key=lambda r: (r.get("account") or "", r.get("time") or 0))
 
         os.makedirs(export_dir, exist_ok=True)

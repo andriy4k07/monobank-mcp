@@ -14,10 +14,12 @@ from monobank_mcp.config import Config
 from monobank_mcp.tools import (
     analytics,
     cache,
+    categories,
     client_info,
     crawler,
     currency,
     export,
+    insights,
     statement,
 )
 
@@ -28,9 +30,10 @@ _INSTRUCTIONS = (
     "(get_client_info), виписка за вікно <=31 доби (get_statement), "
     "завантаження історії у локальний кеш (crawl_transactions), курси валют "
     "(get_currency_rates) та офлайн-аналітика кешу (read_cache, "
-    "export_cache, analyze_spending, cache_status). Записів у банк немає.\n"
+    "export_cache, analyze_spending, analyze_counterparties, find_recurring, "
+    "compare_months, cache_status). Власні категорії — set_category_rule. Записів у банк немає.\n"
     "Порядок роботи: get_client_info (id рахунків) -> get_currency_rates "
-    "(курси) -> crawl_transactions (історія в кеш) -> read_cache / "
+    "(курси) -> crawl_transactions (уперше вся історія, далі лише нове) -> read_cache / "
     "analyze_spending (без мережі). Прямий get_statement — лише для одного "
     "вікна <=31 доби; для довших періодів crawler сам нарізає вікна по 31 "
     "добі й дочитує повні сторінки (500 записів).\n"
@@ -45,7 +48,7 @@ _INSTRUCTIONS = (
 
 
 def create_server(config: Config, *, client: MonobankClient | None = None) -> MCPServer:
-    """Створює MCPServer з усіма 8 інструментами та prompts.
+    """Створює MCPServer з усіма інструментами та prompts.
 
     client — ін'єкція для тестів (детермінований now/sleep); в продакшені
     None і створюється MonobankClient(config).
@@ -80,5 +83,7 @@ def create_server(config: Config, *, client: MonobankClient | None = None) -> MC
     cache.register(mcp, client, config)
     export.register(mcp, client, config)
     analytics.register(mcp, client, config)
+    insights.register(mcp, client, config)
+    categories.register(mcp, client, config)
     prompts.register(mcp)
     return mcp
