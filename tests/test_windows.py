@@ -270,6 +270,26 @@ async def test_crawl_survives_400_and_stops_at_data_floor(tmp_path):
     assert bank.calls[-1][0] > data_floor - 4 * STATEMENT_MAX_PERIOD_SECONDS
 
 
+async def test_data_floor_is_located_and_rejected_ranges_are_exact(tmp_path):
+    """T-02: межу історії знаходить _fetch_above_floor, відбите — без щілин."""
+    floor = NOW - 80 * DAY
+    window = STATEMENT_MAX_PERIOD_SECONDS
+    bank = RejectingBank(
+        [tx("a", NOW - 10 * DAY), tx("edge", floor + 2 * DAY)], before=floor
+    )
+    store = CacheStore(str(tmp_path))
+    result = await crawl(bank, store)
+    assert ids(store) == {"a", "edge"}
+    assert result["stopReason"] == "reached_data_floor"
+    found = store.coverage("acct")[0][0]
+    assert floor <= found <= floor + 2 * DAY  # точність REJECT_SPLIT_MIN_SECONDS
+    assert result["rejectedRanges"] == [
+        {"dateFrom": NOW - 3 * window, "dateTo": found},
+        {"dateFrom": NOW - 4 * window, "dateTo": NOW - 3 * window},
+        {"dateFrom": NOW - 5 * window, "dateTo": NOW - 4 * window},
+    ]
+
+
 async def test_crawl_one_rejected_window_does_not_kill_history(tmp_path):
     """Один 400 посеред історії: діра локується й пропускається, старші
     вікна з даними доходять до кешу, stopReason — як без діри."""
@@ -412,6 +432,16 @@ async def test_incremental_hole_heal_below_top_does_not_move_synced(tmp_path):
     assert result["stopReason"] == "incremental"
     assert result["rejectedRanges"], "400-хвіст має бути зафіксований"
     assert store.synced_to("acct") == coverage_top  # НЕ now: хвіст не прочитаний
+
+
+async def test_reversed_hold_on_window_edge_is_dropped(tmp_path):
+    """F4: холд рівно на нижній межі вікна не прибирався ніколи."""
+    store = CacheStore(str(tmp_path))
+    since = NOW - 5 * DAY
+    await crawl(FakeBank([tx("edge", since, hold=True)]), store, since_ts=since)
+    assert ids(store) == {"edge"}
+    await crawl(FakeBank(), store, since_ts=since)
+    assert ids(store) == set()
 
 
 # ------------------------------------------- холди, проведені після 30 діб (F5)
