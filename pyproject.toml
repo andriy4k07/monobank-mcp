@@ -1,0 +1,35 @@
+[project]
+name = "monobank-mcp"
+version = "0.1.0"
+description = "MCP server for the monobank Personal API: read-only accounts, statements, cache and spending analytics"
+license = "MIT"
+authors = [{ name = "andriy4k07" }]
+requires-python = ">=3.11"
+dependencies = [
+    # MCPServer замість FastMCP; верхня межа обов'язкова — 2.0.0 прибрав
+    # mcp.server.fastmcp.
+    "mcp>=2.3,<3",
+    "httpx>=0.27,<1",
+    # Корневой набор CA для httpx/ssl. Явный пин: сертификат импортируется
+    # напрямую (client.py). Ниже 2024.7.4 — отозванные корневые CA
+    # (GHSA-6q48-6c7w-9gw2).
+    "certifi>=2024.7.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+monobank-mcp = "monobank_mcp.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/monobank_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

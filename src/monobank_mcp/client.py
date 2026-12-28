@@ -1,0 +1,337 @@
+"""HTTP-клієнт особистого API monobank (api.monobank.ua).
+
+Особливості:
+- спільний token bucket: не більше одного запиту на MONOBANK_REQUEST_INTERVAL
+  секунд (API відповідає 429 при сплесках частіше ~2-3 запитів/с);
+- експоненційний backoff із джиттером на 429/5xx з урахуванням Retry-After,
+  максимум MAX_ATTEMPTS спроб;
+- SafeError ніколи не відлунює тіло відповіді сервера і не містить токена;
+- режим фікстур: якщо MONOBANK_FIXTURES_DIR заданий, замість HTTP читаються
+  файли <dir>/<endpoint>.json (див. _fixture_name);
+- відповіді повертаються як словники/списки без жорсткої валідації
+  (optional + passthrough): невідомі полі зберігаються як є.
+
+Час і sleep ін'єктуються в конструкторі — тести детерміновані й без снів.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import glob
+import json
+import logging
+import os
+import random
+import re
+import time
+
+import certifi
+import httpx
+
+from monobank_mcp.config import Config
+
+logger = logging.getLogger(__name__)
+
+# Ідентифікатори акаунтів monobank — URL-safe; фільтр від ін'єкцій у шлях/файл.
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{1,128}$")
+_STATEMENT_RE = re.compile(
+    r"^/personal/statement/([A-Za-z0-9_=\-]{1,128})/(\d+)/(\d+)$"
+)
+
+# Дозволені шляхи: фіксований origin, фіксований GET, явний allowlist.
+_ALLOWED_EXACT = frozenset(
+    {"/personal/client-info", "/bank/currency", "/personal/transactions/cursor"}
+)
+
+# Публічні GET за офіційною специфікацією: X-Token на них НЕ надсилається
+# (і токен не обов'язковий) — банківські курси доступні без авторизації.
+_PUBLIC_PATHS = frozenset({"/bank/currency"})
+
+
+class SafeError(Exception):
+    """Безпечна помилка клієнта.
+
+    Повідомення формулюється вручну: тіло відповіді API, заголовки та токен
+    у нього не потрапляють — вони можуть містити ПДн або креденціали.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+
+
+class _TokenBucket:
+    """Роздільник запитів: між двома вихідними запитами >= interval секунд."""
+
+    def __init__(self, interval: float, now, sleep) -> None:
+        self._interval = max(0.0, float(interval))
+        self._now = now
+        self._sleep = sleep
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = self._now()
+            target = max(self._next_allowed, now)
+            wait = target - now
+            if wait > 0:
+                await self._sleep(wait)
+            self._next_allowed = target + self._interval
+
+
+class MonobankClient:
+    """Клієнт GET-ендпоінтів Personal API: token bucket + backoff + фікстури."""
+
+    MAX_ATTEMPTS = 6
+    BACKOFF_BASE = 0.5  # секунди: 0.5, 1, 2, 4 ...
+    BACKOFF_CAP = 30.0  # стеля одиночної паузи, сек
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        sleep=None,
+        now=None,
+        rng=None,
+        transport=None,
+    ) -> None:
+        self.config = config
+        self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._now = now if now is not None else time.time
+        self._rng = rng if rng is not None else random.Random()
+        self._bucket = _TokenBucket(config.request_interval, self._now, self._sleep)
+        self._http: httpx.AsyncClient | None = None
+        if not config.fixtures_dir:
+            self._http = httpx.AsyncClient(
+                base_url=config.base_url,
+                timeout=config.timeout,
+                verify=certifi.where(),
+                follow_redirects=False,
+                headers={"Accept": "application/json"},
+                # None у продакшені; MockTransport у тестах.
+                transport=transport,
+            )
+
+    # ------------------------------------------------------------------ час
+
+    def now(self) -> float:
+        """Поточний час у unix-секундах (ін'єктований у тестах)."""
+        return self._now()
+
+    # ------------------------------------------------------------- transport
+
+    async def aclose(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    def _check_path(self, path: str) -> None:
+        if path in _ALLOWED_EXACT or _STATEMENT_RE.match(path):
+            return
+        raise SafeError(
+            "READ_ONLY",
+            "Дозволені лише GET-запити до client-info, statement, "
+            "transactions/cursor та bank/currency.",
+        )
+
+    async def request(self, path: str):
+        """GET path -> розпарсений JSON (dict|list).
+
+        У режимі фікстур HTTP не виходить за межі файлової системи. Публічні
+        шляхи (/bank/currency) не потребують токена і отримують порожні
+        заголовки авторизації.
+        """
+        self._check_path(path)
+        if self.config.fixtures_dir:
+            return self._fixture(path)
+        public = path in _PUBLIC_PATHS
+        token = self.config.api_key
+        if not public and not token:
+            raise SafeError(
+                "TOKEN_MISSING",
+                "Токен API не задано: встановіть MONOBANK_API_KEY "
+                "(або MONOBANK_API_KEY_FILE).",
+            )
+        assert self._http is not None
+        headers = {} if public else {"X-" "Token": token}
+        for attempt in range(self.MAX_ATTEMPTS):
+            await self._bucket.acquire()
+            try:
+                response = await self._http.get(path, headers=headers)
+            except httpx.HTTPError as exc:
+                # Деталі мережевої помилки (URL, підрядники) не повторюємо.
+                logger.warning("network error: %s", type(exc).__name__)
+                if attempt == self.MAX_ATTEMPTS - 1:
+                    raise SafeError(
+                        "NETWORK_ERROR",
+                        "Не вдалося зв'язатися з monobank. Тіло відповіді "
+                        "не логується.",
+                    ) from None
+                await self._backoff(attempt, None)
+                continue
+            status = response.status_code
+            if status == 200:
+                try:
+                    return response.json()
+                except (ValueError, UnicodeDecodeError):
+                    raise SafeError(
+                        "BANK_RESPONSE",
+                        "monobank повернув некоректний JSON.",
+                    ) from None
+            if status in (401, 403):
+                raise SafeError(
+                    "TOKEN_REJECTED",
+                    "monobank відхилив токен (HTTP %d). Перевірте його в "
+                    "кабінеті банку." % status,
+                )
+            if status == 400:
+                # Типова причина — період витягу >31 доба або некоректні
+                # межі. Тіло відповіді навмисно не відлунюється.
+                raise SafeError(
+                    "BANK_REJECTED_REQUEST",
+                    "monobank відхилив запит (HTTP 400). Перевірте період: "
+                    "витяг не довший за 31 добу, 'to' не в майбутньому.",
+                )
+            if status == 404:
+                raise SafeError(
+                    "NOT_FOUND",
+                    "monobank відповів 404: невідомий рахунок або ендпоінт.",
+                )
+            if status == 429 or status >= 500:
+                if attempt == self.MAX_ATTEMPTS - 1:
+                    raise SafeError(
+                        "RATE_LIMITED" if status == 429 else "BANK_UNAVAILABLE",
+                        "monobank повернув HTTP %d після %d спроб. Спробуйте "
+                        "пізніше." % (status, self.MAX_ATTEMPTS),
+                    )
+                await self._backoff(attempt, _retry_after(response))
+                continue
+            raise SafeError(
+                "BANK_ERROR",
+                "monobank повернув HTTP %d. Тіло відповіді не логується."
+                % status,
+            )
+        raise SafeError(  # pragma: no cover — вихід з циклу завжди через raise
+            "BANK_ERROR", "Не вдалося отримати відповідь від monobank."
+        )
+
+    async def _backoff(self, attempt: int, retry_after: float | None) -> None:
+        """Експоненційна пауза з джиттером; Retry-After — як мінімум."""
+        delay = min(self.BACKOFF_CAP, self.BACKOFF_BASE * (2 ** attempt))
+        delay *= self._rng.uniform(0.5, 1.5)
+        if retry_after is not None:
+            delay = min(max(delay, retry_after), 90.0)
+        await self._sleep(delay)
+
+    # -------------------------------------------------------------- fixtures
+
+    def _fixture(self, path: str):
+        """Читає <fixtures_dir>/<name>.json для дозволених шляхів."""
+        name = _fixture_name(path)
+        directory = self.config.fixtures_dir
+        candidate = os.path.join(directory, name)
+        if not os.path.isfile(candidate):
+            # Для statement допускається préфіксний fallback:
+            # statement-<account>-<from>-<to>.json -> єдиний
+            # statement-<account>-*.json (детерміновано, з сортуванням).
+            match = _STATEMENT_RE.match(path)
+            if match:
+                account = match.group(1)
+                pattern = os.path.join(
+                    directory, f"statement-{account}-*.json"
+                )
+                found = sorted(glob.glob(pattern))
+                if len(found) == 1:
+                    candidate = found[0]
+            else:
+                found = []
+        if not os.path.isfile(candidate):
+            raise SafeError(
+                "FIXTURE_MISSING",
+                "Фікстура не знайдена: %s (MONOBANK_FIXTURES_DIR=%s)"
+                % (name, directory),
+            )
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError, UnicodeDecodeError):
+            raise SafeError(
+                "FIXTURE_INVALID",
+                "Фікстура %s нечитається або містить некоректний JSON." % name,
+            ) from None
+
+    # ------------------------------------------------------------- endpoints
+
+    async def get_client_info(self) -> dict:
+        """GET /personal/client-info (саме client-info, не customer-info)."""
+        data = await self.request("/personal/client-info")
+        if not isinstance(data, dict):
+            raise SafeError(
+                "BANK_RESPONSE", "Неочікувана форма відповіді client-info."
+            )
+        return data
+
+    async def get_statement(self, account: str, from_ts: int, to_ts: int) -> list:
+        """GET /personal/statement/{account}/{from}/{to} — одне вікно."""
+        if not ACCOUNT_ID_RE.match(account or ""):
+            raise SafeError(
+                "INVALID_ACCOUNT",
+                "Використовуйте ідентифікатор рахунку з get_client_info.",
+            )
+        if not (isinstance(from_ts, int) and isinstance(to_ts, int)) or to_ts <= from_ts:
+            raise SafeError(
+                "INVALID_PERIOD", "Потрібно from < to у unix-секундах."
+            )
+        data = await self.request(
+            f"/personal/statement/{account}/{from_ts}/{to_ts}"
+        )
+        if not isinstance(data, list):
+            raise SafeError(
+                "BANK_RESPONSE", "Неочікувана форма відповіді statement."
+            )
+        return data
+
+    async def get_transactions_cursor(self) -> list:
+        """GET /personal/transactions/cursor — найстаріші транзакції по акаунтах."""
+        data = await self.request("/personal/transactions/cursor")
+        if not isinstance(data, list):
+            raise SafeError(
+                "BANK_RESPONSE", "Неочікувана форма відповіді cursor."
+            )
+        return data
+
+    async def get_currency_rates(self) -> list:
+        """GET /bank/currency — публічний: без токена і без заголовка X-Token."""
+        data = await self.request("/bank/currency")
+        if not isinstance(data, list):
+            raise SafeError(
+                "BANK_RESPONSE", "Неочікувана форма відповіді currency."
+            )
+        return data
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Retry-After у секундах (лише числова форма), інакше None."""
+    raw = response.headers.get("Retry-After", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _fixture_name(path: str) -> str:
+    """Шлях API -> ім'я файла фікстури."""
+    if path == "/personal/client-info":
+        return "client-info.json"
+    if path == "/bank/currency":
+        return "currency.json"
+    if path == "/personal/transactions/cursor":
+        return "transactions-cursor.json"
+    match = _STATEMENT_RE.match(path)
+    if match:
+        account, from_ts, to_ts = match.groups()
+        return f"statement-{account}-{from_ts}-{to_ts}.json"
+    raise SafeError("READ_ONLY", "Недозволений шлях: %s" % path)
