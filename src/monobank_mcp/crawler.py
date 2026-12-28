@@ -182,9 +182,29 @@ async def crawl_account(
         )
         while to > span_from:
             frm = max(to - STATEMENT_MAX_PERIOD_SECONDS, span_from)
+            newest = to == now_ts
             items, window_truncated, rejected = await _fetch_window_resilient(
-                client, account, frm, to, page_limit, split_min
+                client, account, frm, to, page_limit,
+                STATEMENT_MAX_PERIOD_SECONDS if newest else split_min,
             )
+            if newest and rejected:
+                # Відбито й останні дні — банк не віддає цей рахунок зовсім (напр.
+                # операцій ще не було): дробити вікна далі — десятки марних запитів.
+                probe = await _fetch_window_resilient(
+                    client, account, to - REJECT_SPLIT_MIN_SECONDS, to, page_limit
+                )
+                if probe[2]:
+                    store.mark_crawled(
+                        account, stop_reason="account_rejected", synced_to=None
+                    )
+                    return {
+                        "account": account, "count": total_added, "oldest": oldest,
+                        "stopReason": "account_rejected",
+                        "rejectedRanges": [{"dateFrom": frm, "dateTo": to}],
+                    }
+                items, window_truncated, rejected = await _fetch_window_resilient(
+                    client, account, frm, to, page_limit, split_min
+                )
             truncated = truncated or window_truncated
             # Stale-hold purge і coverage лише для прочитаного повністю.
             total_added += store.add_records(  # checkpoint після вікна
