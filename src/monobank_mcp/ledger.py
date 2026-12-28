@@ -25,7 +25,12 @@ class Entry:
     currency: int | None
     record: dict
     category: str
-    own_transfer: bool
+    transfer: str | None  # "iban", "pair", "possible" або None
+
+    @property
+    def own_transfer(self) -> bool:
+        """Лише впевнені збіги; "possible" лишається витратою/надходженням."""
+        return self.transfer in ("iban", "pair")
 
 
 def categorize(record: dict, rules: dict[str, str]) -> str:
@@ -46,17 +51,19 @@ def _money_keys(record: dict, currency: int | None) -> set[tuple[int, int]]:
 
 def find_own_transfers(
     store: CacheStore, since: int | None = None, until: int | None = None
-) -> set[tuple[str, str]]:
-    """{(акаунт, id)} переказів між власними рахунками.
+) -> dict[tuple[str, str], str]:
+    """{(акаунт, id): причина} переказів між власними рахунками.
 
-    Переказ — списання й зарахування однакової суми на різних рахунках кешу:
-    обидва з MCC переказу й майже одночасні або пов'язані IBAN-ом власника.
+    Переказ — списання й зарахування однакової суми на різних рахунках кешу.
+    "iban" — IBAN власного рахунку в записі або в його пари; "pair" — обидва
+    з MCC переказу й майже одночасні; "possible" — обидва з MCC переказу без
+    IBAN, але в межах доби: користувач має підтвердити.
     Якщо другого рахунку немає в кеші, без IBAN переказ не впізнати.
     """
     ibans = store.own_ibans()
     lo = None if since is None else since - DAY
     hi = None if until is None else until + DAY
-    own: set[tuple[str, str]] = set()
+    own: dict[tuple[str, str], str] = {}
     debits = []
     credits = defaultdict(list)
     for account in store.iter_accounts():
@@ -69,7 +76,7 @@ def find_own_transfers(
             if target == account:
                 target = None
             if target is not None:
-                own.add((account, str(record["id"])))
+                own[account, str(record["id"])] = "iban"
             side = (account, str(record["id"]), record["time"], record.get("mcc"), target)
             keys = _money_keys(record, currency)
             if amount < 0:
@@ -77,23 +84,40 @@ def find_own_transfers(
             else:
                 for key in keys:
                     credits[key].append(side)
+    debits.sort(key=lambda d: d[0][2])
 
     used = set()
-    for (account, tx_id, ts, mcc, target), keys in sorted(debits, key=lambda d: d[0][2]):
-        best = None
-        for other in {c for key in keys for c in credits.get(key, ())}:
-            other_account, other_id, other_ts, other_mcc, other_target = other
-            if other_account == account or (other_account, other_id) in used:
+    # Спершу всі впевнені пари, щоб сумнівна не забрала чужу половину.
+    for possible in (False, True):
+        for (account, tx_id, ts, mcc, target), keys in debits:
+            if possible and (account, tx_id) in own:
                 continue
-            gap = abs(other_ts - ts)
-            linked = target == other_account or other_target == account
-            transfers = mcc in TRANSFER_MCC and other_mcc in TRANSFER_MCC
-            if gap <= (IBAN_PAIR_SECONDS if linked else PAIR_SECONDS if transfers else -1):
-                rank = (not linked, gap, other_account, other_id)
-                best = rank if best is None else min(best, rank)
-        if best is not None:
-            used.add(best[2:])
-            own.update({(account, tx_id), best[2:]})
+            best = None
+            for other in {c for key in keys for c in credits.get(key, ())}:
+                other_account, other_id, other_ts, other_mcc, other_target = other
+                partner = (other_account, other_id)
+                if other_account == account or partner in used:
+                    continue
+                gap = abs(other_ts - ts)
+                linked = target == other_account or other_target == account
+                transfers = mcc in TRANSFER_MCC and other_mcc in TRANSFER_MCC
+                if possible:
+                    matched = transfers and partner not in own and gap <= DAY
+                else:
+                    matched = (
+                        linked and gap <= IBAN_PAIR_SECONDS
+                        or transfers and gap <= PAIR_SECONDS
+                    )
+                if matched:
+                    rank = (not linked, gap, other_account, other_id)
+                    best = rank if best is None else min(best, rank)
+            if best is not None:
+                partner = best[2:]
+                used.add(partner)
+                reason = "possible" if possible else "pair" if best[0] else "iban"
+                for side_key in ((account, tx_id), partner):
+                    if own.get(side_key) != "iban":
+                        own[side_key] = reason
     return own
 
 
@@ -103,7 +127,7 @@ def load_entries(
     since: int | None = None,
     until: int | None = None,
 ) -> list[Entry]:
-    """Записи вибраних акаунтів за період із категорією та ознакою own_transfer."""
+    """Записи вибраних акаунтів за період із категорією та причиною переказу."""
     rules = store.category_rules()
     own = find_own_transfers(store, since, until)
     entries = []
@@ -112,7 +136,7 @@ def load_entries(
         entries += [
             Entry(
                 account, currency, record, categorize(record, rules),
-                (account, str(record["id"])) in own,
+                own.get((account, str(record["id"]))),
             )
             for record in store.load_account(account, since, until)
         ]

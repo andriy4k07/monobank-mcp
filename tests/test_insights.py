@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import find_own_transfers
 from monobank_mcp.server import create_server
-from monobank_mcp.tools.common import KYIV
+from monobank_mcp.tools.common import KYIV, convert_to, rate_lookup, to_units
 
 from conftest import DAY, NOW, call_tool, make_client, make_config
 
@@ -62,35 +62,35 @@ def test_own_transfer_pairs(store):
               operationAmount=-400000, currencyCode=980)
     usd = put(store, "usd", NOW - DAY + 5, 100, mcc=4829,
               operationAmount=400000, currencyCode=980)
-    assert find_own_transfers(store) == {
-        ("card", out), ("fop", into), ("card", uah), ("usd", usd),
-    }
+    assert find_own_transfers(store) == dict.fromkeys(
+        [("card", out), ("fop", into), ("card", uah), ("usd", usd)], "pair"
+    )
 
 
 def test_not_own_transfers(store):
     put(store, "card", NOW, -500, mcc=5411)            # покупка
     put(store, "fop", NOW, 500, mcc=4829)              # випадковий збіг суми
-    put(store, "card", NOW - DAY, -70, mcc=4829)       # замало збігу в часі
-    put(store, "fop", NOW - DAY + 600, 70, mcc=4829)
+    put(store, "card", NOW - 9 * DAY, -70, mcc=4829)   # понад добу
+    put(store, "fop", NOW - 8 * DAY + 600, 70, mcc=4829)
     put(store, "card", NOW - 2 * DAY, -5, mcc=4829)    # той самий рахунок
     put(store, "card", NOW - 2 * DAY, 5, mcc=4829)
     put(store, "usd", NOW - 3 * DAY, -9, mcc=4829)     # різна валюта
     put(store, "card", NOW - 3 * DAY, 9, mcc=4829)
-    assert find_own_transfers(store) == set()
+    assert find_own_transfers(store) == {}
 
 
 def test_one_credit_matches_one_debit(store):
     first = put(store, "card", NOW, -500, mcc=4829)
     into = put(store, "fop", NOW + 1, 500, mcc=4829)
     put(store, "card", NOW + 60, -500, mcc=4829)  # такий самий, але людині
-    assert find_own_transfers(store) == {("card", first), ("fop", into)}
+    assert find_own_transfers(store) == {("card", first): "pair", ("fop", into): "pair"}
 
 
 def test_own_iban_links_slow_transfer(store):
     store.set_account("card", iban="UA-CARD")
     out = put(store, "fop", NOW, -900, mcc=4829, counterIban="UA-CARD")
     into = put(store, "card", NOW + 5 * 3600, 900, mcc=4829)
-    assert find_own_transfers(store) == {("fop", out), ("card", into)}
+    assert find_own_transfers(store) == {("fop", out): "iban", ("card", into): "iban"}
 
 
 async def test_analyze_excludes_own_transfers(store, server):
@@ -222,3 +222,141 @@ async def test_compare_months(store, server):
         await call_tool(server, "compare_months", {"month": "2026-01"})
     with pytest.raises(ToolError):
         await call_tool(server, "compare_months", {"month": "2025-13"})
+
+
+# -------------------------------------------------------------- цілі копійки
+
+
+def test_conversion_is_exact_and_rounds_half_up():
+    lookup = rate_lookup([
+        {"currencyCodeA": 840, "currencyCodeB": 980, "rateBuy": 41.3, "rateSell": 41.7},
+        {"currencyCodeA": 978, "currencyCodeB": 980, "rateCross": 2.5},
+    ])
+    assert convert_to(-5000, 840, lookup) == -207500  # курс 41.5
+    assert convert_to(1, 978, lookup) == 3  # 2.5 коп. -> від нуля, не banker's
+    assert convert_to(-1, 978, lookup) == -3
+    assert convert_to(83, 980, lookup, 840) == 2  # 83 / 41.5
+    assert convert_to(100, 978, lookup, 840) == 6  # 250 / 41.5 = 6.02
+    assert convert_to(True, 980, lookup) is None
+    assert convert_to(100, 826, lookup) is None
+
+
+async def test_many_small_sums_stay_exact(store, server):
+    for _ in range(1000):
+        put(store, "card", NOW, -0.1)
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalOut"] == -100.0
+    assert data["top"][0]["sum"] == -100.0
+
+
+# ----------------------------------------------------------- сумнівні перекази
+
+
+def test_certain_pair_beats_possible(store):
+    # Раніше списання не має забрати зарахування, що є впевненою парою пізнішого.
+    early = put(store, "card", NOW - 3600, -500, mcc=4829)
+    out = put(store, "card", NOW, -500, mcc=4829)
+    into = put(store, "fop", NOW + 5, 500, mcc=4829)
+    found = find_own_transfers(store)
+    assert found == {("card", out): "pair", ("fop", into): "pair"}
+    assert ("card", early) not in found
+
+
+async def test_possible_transfer_is_not_excluded(store, server):
+    put(store, "card", NOW - 3600, -70, mcc=4829)
+    put(store, "fop", NOW, 70, mcc=4829)
+    assert set(find_own_transfers(store).values()) == {"possible"}
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"] == {"totalIn": 70, "totalOut": -70, "net": 0}
+    assert (data["ownTransfersExcluded"], data["possibleOwnTransfers"]) == (0, 2)
+    rows = (await call_tool(server, "read_cache"))["rows"]
+    assert [(r["ownTransfer"], r["transferMatch"]) for r in rows] == [(False, "possible")] * 2
+
+
+# ------------------------------------------------------------ банківський текст
+
+
+async def test_invisible_chars_removed_and_marked(store, server):
+    dirty = "Ма\u200bга\u202eзин\U000e0041\ufeff"
+    put(store, "card", NOW, -10, dirty)
+    result = await server.call_tool("read_cache", {})
+    text = result.content[0].text
+    assert text.lstrip("{ \n").startswith('"untrustedText"')
+    assert '"Магазин"' in text
+    # У кеші текст лишається як є.
+    assert store.load_account("card")[0]["description"] == dirty
+    for name in ("analyze_spending", "analyze_counterparties", "find_recurring",
+                 "compare_months", "get_financial_summary"):
+        assert "untrustedText" in await call_tool(server, name), name
+
+
+# ----------------------------------------------------------- підсумок місяця
+
+
+def _no_strings(value) -> None:
+    assert value is None or type(value) in (int, float), value
+
+
+async def test_financial_summary(store, server, monkeypatch):
+    put(store, "card", at("2025-08-20"), -1, "початок кешу")
+    for month in ("09", "10", "11"):
+        put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
+    put(store, "card", at("2025-12-01"), 1000, "Зарплата")
+    put(store, "card", at("2025-12-05"), -300, "Магазин")
+    put(store, "usd", at("2025-12-06"), -2.5, "Таксі", 4121)  # 100 грн
+    put(store, "card", at("2025-12-07"), -500, mcc=4829)  # між своїми
+    put(store, "fop", at("2025-12-07"), 500, mcc=4829)
+
+    stats = store.stats()
+    for entry in stats.values():
+        entry.update(syncedTo=NOW - 100, lastCrawl="2025-12-01T00:00:00Z", gaps=[])
+    stats["usd"]["syncedTo"] = NOW - 200
+    stats["card"]["gaps"] = [
+        {"dateFrom": at("2024-01-01"), "dateTo": at("2024-01-02")},  # поза періодом
+        {"dateFrom": at("2025-10-01"), "dateTo": at("2025-10-02")},
+    ]
+    monkeypatch.setattr(CacheStore, "stats", lambda self: stats)
+
+    data = await call_tool(server, "get_financial_summary")
+    assert (data["month"], data["incomplete"]) == ("2025-12", True)
+    assert (data["income"], data["expenses"], data["net"]) == (1000, 400, 600)
+    assert data["savingsRatePercent"] == 60
+    assert [(g["sum"], g["sharePercent"]) for g in data["topCategories"]] == [
+        (300, 75), (100, 25),
+    ]
+    assert data["comparison"]["total"] == {
+        "current": 400, "average": 100, "change": 300, "changePercent": 300,
+    }
+    assert data["comparison"]["biggestChanges"][0]["change"] == 200
+    assert data["ownTransfersExcluded"] == 2 and data["possibleOwnTransfers"] == 0
+    assert data["data"]["syncedTo"] == NOW - 200
+    assert data["data"]["staleAccounts"] == ["card", "fop", "usd"]
+    assert [g["dateFrom"] for g in data["data"]["gaps"]] == [at("2025-10-01")]
+    assert len(data["data"]["warnings"]) == 2
+    for value in (data["income"], data["expenses"], data["net"],
+                  *data["comparison"]["total"].values(),
+                  *(g["sum"] for g in data["topCategories"]),
+                  data["recurring"]["monthlyTotalUah"]):
+        _no_strings(value)
+
+
+async def test_financial_summary_empty_cache(tmp_path):
+    cfg = make_config(tmp_path)
+    data = await call_tool(
+        create_server(cfg, client=make_client(cfg)), "get_financial_summary"
+    )
+    assert (data["income"], data["expenses"], data["net"]) == (0, 0, 0)
+    assert data["savingsRatePercent"] is None and data["topCategories"] == []
+    assert data["data"]["syncedTo"] is None
+    assert data["data"]["warnings"] == ["Кеш порожній: виклич crawl_transactions."]
+
+
+def test_to_units_is_a_float():
+    assert type(to_units(5)) is float and to_units(None) is None
+
+
+async def test_summary_warns_about_failed_crawl(store, server):
+    put(store, "card", NOW, -10)
+    store.mark_crawled("card", stop_reason="error:RATE_LIMITED", synced_to=NOW)
+    data = (await call_tool(server, "get_financial_summary"))["data"]
+    assert any("обірвалося" in w for w in data["warnings"])

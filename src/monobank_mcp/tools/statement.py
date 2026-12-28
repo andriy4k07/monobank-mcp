@@ -14,7 +14,7 @@ from monobank_mcp.config import Config, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import categorize
 from monobank_mcp.tools.common import (
-    parse_bound, rate_lookup, to_json, project_transaction,
+    bank_json, parse_bound, rate_lookup, project_transaction,
 )
 
 
@@ -103,7 +103,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             (i["time"] for i in items if isinstance(i, dict) and isinstance(i.get("time"), int)),
             default=None,
         )
-        return to_json({
+        return bank_json({
             "account": account,
             "from": from_ts,
             "to": to_ts,

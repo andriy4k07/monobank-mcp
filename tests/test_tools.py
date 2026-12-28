@@ -37,6 +37,7 @@ EXPECTED_TOOLS = {
     "analyze_counterparties",
     "find_recurring",
     "compare_months",
+    "get_financial_summary",
     "set_category_rule",
     "list_category_rules",
 }

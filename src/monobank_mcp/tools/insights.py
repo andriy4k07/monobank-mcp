@@ -1,10 +1,12 @@
-"""Інструменти analyze_counterparties, find_recurring і compare_months."""
+"""Інструменти analyze_counterparties, find_recurring, compare_months і
+get_financial_summary."""
 
 from __future__ import annotations
 
 import re
 from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
 from statistics import median
 from typing import Annotated, Literal
 
@@ -17,10 +19,11 @@ from monobank_mcp.cache import CacheStore
 from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
 from monobank_mcp.ledger import DAY, TRANSFER_MCC, load_entries
-from monobank_mcp.tools.analytics import group_key
-from monobank_mcp.tools.cache import _select_accounts
+from monobank_mcp.tools.analytics import group_key, spending
+from monobank_mcp.tools.cache import _select_accounts, account_status
 from monobank_mcp.tools.common import (
-    KYIV, convert_to, parse_period, rate_lookup, to_json, to_units,
+    KYIV, bank_json, convert_to, parse_period, rate_lookup, round_minor,
+    to_units,
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -28,6 +31,10 @@ _READ_ONLY = ToolAnnotations(
     destructive_hint=False,
     idempotent_hint=True,
     open_world_hint=False,
+)
+_MONTH = Field(
+    pattern=r"^20\d\d-(0[1-9]|1[0-2])$",
+    description="Місяць YYYY-MM (по замовчуванню — поточний)",
 )
 _ACCOUNTS = Field(description="'all' (по замовчуванню) або id рахунків через кому")
 
@@ -42,6 +49,8 @@ _REGULAR_SHARE = 0.75
 # Транзакція нетипова, якщо в стільки разів більша за медіану своєї категорії.
 _UNUSUAL_RATIO = 3
 _UNUSUAL_MIN_SAMPLES = 5
+# Стисла відповідь для локальної LLM.
+_SUMMARY_TOP = 5
 
 
 def _day(ts: int) -> str:
@@ -81,6 +90,254 @@ def _series(entries: list) -> list[tuple[str, list]]:
         by_price[_price(entry)].append(entry)
     found = ((_period_of([e.record["time"] for e in g]), g) for g in by_price.values())
     return [(period, group) for period, group in found if period]
+
+
+def recurring(
+    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    include_inactive: bool = False,
+) -> dict:
+    merchants = defaultdict(list)
+    for entry in load_entries(store, selected):
+        if not entry.own_transfer and (entry.record.get("amount") or 0) < 0:
+            name = str(entry.record.get("description") or "").strip()
+            merchants[name.casefold()].append(entry)
+    rows = []
+    for entries in merchants.values():
+        entries.sort(key=lambda e: e.record["time"])
+        for period, group in _series(entries):
+            days, months = (365, 12) if period == "yearly" else (30, 1)
+            last = group[-1]
+            last_ts = last.record["time"]
+            active = now_ts - last_ts <= 1.5 * days * DAY
+            if not active and not include_inactive:
+                continue
+            price, code = _price(last)
+            changed = next(
+                (i for i in range(len(group) - 1, 0, -1)
+                 if _price(group[i - 1]) != (price, code)), None
+            )
+            value = convert_to(abs(last.record["amount"]), last.currency, lookup)
+            rows.append({
+                "merchant": last.record.get("description"),
+                "category": last.category,
+                "period": period,
+                "payments": len(group),
+                "price": to_units(price),
+                "currencyCode": code,
+                "previousPrice": (
+                    to_units(_price(group[changed - 1])[0]) if changed else None
+                ),
+                "priceChangedAt": (
+                    _day(group[changed].record["time"]) if changed else None
+                ),
+                "firstDate": _day(group[0].record["time"]),
+                "lastDate": _day(last_ts),
+                "nextExpected": _day(last_ts + days * DAY) if active else None,
+                "active": active,
+                "monthlyUah": (
+                    None if value is None
+                    else to_units(round_minor(Decimal(value) / months))
+                ),
+            })
+    rows.sort(key=lambda r: r["monthlyUah"] or 0, reverse=True)
+    return {
+        "monthlyTotalUah": to_units(
+            sum(round((r["monthlyUah"] or 0) * 100) for r in rows if r["active"])
+        ),
+        "recurring": rows,
+    }
+
+
+def compare(
+    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    month: str | None = None, baseline_months: int = 3,
+    group_by: str = "category", top: int = 15,
+) -> dict:
+    month = month or _day(now_ts)[:7]
+    target = int(month[:4]) * 12 + int(month[5:]) - 1
+    start, end = _month_start(target), _month_start(target + 1)
+    if start > now_ts:
+        raise ToolError("month у майбутньому")
+    elapsed = min(now_ts + 1, end) - start
+    incomplete = now_ts < end
+
+    stats = store.stats()
+    oldest = min(
+        (stats[a]["oldest"] for a in selected if stats[a]["oldest"] is not None),
+        default=now_ts,
+    )
+    # {місяць: [початок, кінець)} — лише місяці, які кеш покриває від початку.
+    spans = {target: (start, start + elapsed)}
+    for index in range(target - baseline_months, target):
+        lo, hi = _month_start(index), _month_start(index + 1)
+        if lo >= oldest:
+            spans[index] = (lo, min(hi, lo + elapsed) if incomplete else hi)
+    baseline = len(spans) - 1
+
+    current: dict[str, int] = defaultdict(int)
+    previous: dict[str, int] = defaultdict(int)
+    samples = defaultdict(list)
+    candidates = []
+    skipped = 0
+    for entry in load_entries(store, selected, _month_start(min(spans)), end - 1):
+        if entry.own_transfer or (entry.record.get("amount") or 0) >= 0:
+            continue
+        ts = entry.record["time"]
+        index = next((i for i, (lo, hi) in spans.items() if lo <= ts < hi), None)
+        if index is None:
+            continue
+        value = convert_to(-entry.record["amount"], entry.currency, lookup)
+        if value is None:
+            skipped += 1
+            continue
+        key = group_key(entry, group_by)
+        if index == target:
+            current[key] += value
+            candidates.append((value, entry))
+        else:
+            previous[key] += value
+            samples[entry.category].append(value)
+
+    def compared(now_sum: int, before_sum: int) -> dict:
+        average = round_minor(Decimal(before_sum) / baseline) if baseline else None
+        return {
+            "current": to_units(now_sum),
+            "average": to_units(average),
+            "change": None if average is None else to_units(now_sum - average),
+            "changePercent": (
+                round((now_sum * baseline / before_sum - 1) * 100, 1)
+                if baseline and before_sum else None
+            ),
+        }
+
+    groups = [
+        {"group": key, **compared(current.get(key, 0), previous.get(key, 0))}
+        for key in current.keys() | previous.keys()
+    ]
+    groups.sort(key=lambda g: (
+        -abs(g["change"] if g["change"] is not None else g["current"]), g["group"]
+    ))
+    unusual = [
+        {
+            "date": _day(entry.record["time"]),
+            "description": entry.record.get("description"),
+            "category": entry.category,
+            "amountUah": to_units(value),
+            "categoryMedian": to_units(
+                round_minor(Decimal(str(median(samples[entry.category]))))
+            ),
+        }
+        for value, entry in sorted(candidates, key=lambda c: -c[0])
+        if len(samples[entry.category]) >= _UNUSUAL_MIN_SAMPLES
+        and value >= _UNUSUAL_RATIO * median(samples[entry.category])
+    ]
+    return {
+        "month": month,
+        "incomplete": incomplete,
+        "baselineMonths": [
+            f"{i // 12}-{i % 12 + 1:02d}" for i in sorted(spans) if i != target
+        ],
+        "transactionsSkippedNoRate": skipped,
+        "total": compared(sum(current.values()), sum(previous.values())),
+        "groups": groups[:top],
+        "unusual": unusual[:10],
+    }
+
+
+def _data_quality(
+    store: CacheStore, selected: list[str], now_ts: int, lo: int, hi: int
+) -> dict:
+    """Повнота кешу для періоду [lo, hi): до чого синхронізовано, застарілі
+    рахунки та прогалини, що його перетинають."""
+    status = account_status(store, now_ts)
+    synced = [status[a].get("syncedTo") for a in selected]
+    gaps = [
+        {"account": a, "dateFrom": g["dateFrom"], "dateTo": g["dateTo"]}
+        for a in selected
+        for g in status[a].get("gaps") or []
+        if g["dateFrom"] < hi and g["dateTo"] > lo
+    ]
+    stale = [a for a in selected if status[a]["stale"]]
+    synced_to = None if not synced or None in synced else min(synced)
+    warnings = []
+    if not selected:
+        warnings.append("Кеш порожній: виклич crawl_transactions.")
+    elif synced_to is None:
+        warnings.append("Історія завантажена не повністю: виклич crawl_transactions.")
+    if stale:
+        warnings.append("Кеш застарів (понад добу): виклич crawl_transactions.")
+    if any((status[a]["stopReason"] or "").startswith("error:") for a in selected):
+        warnings.append("Останнє оновлення обірвалося: повтори crawl_transactions.")
+    if gaps:
+        warnings.append(
+            "Є прогалини в історії, суми можуть бути неповними: повтори crawl_transactions."
+        )
+    return {
+        "syncedTo": synced_to, "staleAccounts": stale, "gaps": gaps, "warnings": warnings,
+    }
+
+
+def summary(
+    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    month: str | None = None,
+) -> dict:
+    month = month or _day(now_ts)[:7]
+    compared = compare(store, lookup, selected, now_ts, month, top=_SUMMARY_TOP)
+    target = int(month[:4]) * 12 + int(month[5:]) - 1
+    start, end = _month_start(target), _month_start(target + 1)
+    spent = spending(store, lookup, selected, start, end - 1, top=_SUMMARY_TOP)
+    regular = recurring(store, lookup, selected, now_ts)
+
+    totals = spent["totals"]
+    income, expenses = totals["totalIn"], abs(totals["totalOut"])
+    data = _data_quality(store, selected, now_ts, _month_start(target - 3), end)
+    if spent["transactionsSkippedNoRate"] or compared["transactionsSkippedNoRate"]:
+        data["warnings"].append(
+            "Частина операцій без курсу не порахована: виклич get_currency_rates."
+        )
+    has_baseline = bool(compared["baselineMonths"])
+    if selected and not has_baseline:
+        data["warnings"].append("У кеші немає попередніх місяців для порівняння.")
+    return {
+        "month": month,
+        "incomplete": compared["incomplete"],
+        "currency": 980,
+        "income": income,
+        "expenses": expenses,
+        "net": totals["net"],
+        "savingsRatePercent": round(totals["net"] / income * 100, 1) if income else None,
+        "topCategories": [
+            {
+                "group": g["group"],
+                "sum": abs(g["sum"]),
+                "sharePercent": round(abs(g["sum"]) / expenses * 100, 1),
+            }
+            for g in spent["top"]
+        ],
+        "comparison": {
+            "baselineMonths": compared["baselineMonths"],
+            "total": compared["total"],
+            "biggestChanges": compared["groups"][:3] if has_baseline else [],
+        },
+        "unusual": compared["unusual"][:5],
+        "recurring": {
+            "monthlyTotalUah": regular["monthlyTotalUah"],
+            "count": len(regular["recurring"]),
+            "top": [
+                {k: r[k] for k in ("merchant", "period", "monthlyUah", "nextExpected")}
+                for r in regular["recurring"][:_SUMMARY_TOP]
+            ],
+        },
+        "ownTransfersExcluded": spent["ownTransfersExcluded"],
+        "possibleOwnTransfers": spent["possibleOwnTransfers"],
+        "transactionsSkippedNoRate": spent["transactionsSkippedNoRate"],
+        "data": data,
+        "note": (
+            "income включає повернення; expenses — додатна сума витрат. recurring — "
+            "стан на сьогодні, не лише за місяць. possibleOwnTransfers пораховані як "
+            "витрати/надходження: попроси користувача підтвердити."
+        ),
+    }
 
 
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
@@ -130,12 +387,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             )
             if needle not in name.casefold():
                 continue
-            value = convert_to(to_units(record.get("amount")), entry.currency, lookup)
+            value = convert_to(record.get("amount"), entry.currency, lookup)
             if value is None:
                 skipped += 1
                 continue
             person = people.setdefault(name.casefold(), {
-                "name": name, "sent": 0.0, "received": 0.0, "count": 0, "last": 0,
+                "name": name, "sent": 0, "received": 0, "count": 0, "last": 0,
             })
             person["received" if value > 0 else "sent"] += abs(value)
             person["count"] += 1
@@ -143,16 +400,16 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         ranked = sorted(
             people.values(), key=lambda p: p["sent"] + p["received"], reverse=True
         )
-        return to_json({
+        return bank_json({
             "currency": 980,
             "totalCounterparties": len(ranked),
             "transactionsSkippedNoRate": skipped,
             "top": [
                 {
                     "name": p["name"],
-                    "sent": round(p["sent"], 2),
-                    "received": round(p["received"], 2),
-                    "net": round(p["received"] - p["sent"], 2),
+                    "sent": to_units(p["sent"]),
+                    "received": to_units(p["received"]),
+                    "net": to_units(p["received"] - p["sent"]),
                     "count": p["count"],
                     "lastDate": _day(p["last"]),
                 }
@@ -180,55 +437,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         accounts: Annotated[str, _ACCOUNTS] = "all",
     ) -> str:
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
-        now_ts = int(client.now())
-        merchants = defaultdict(list)
-        for entry in load_entries(store, _select_accounts(store, accounts)):
-            if not entry.own_transfer and (entry.record.get("amount") or 0) < 0:
-                name = str(entry.record.get("description") or "").strip()
-                merchants[name.casefold()].append(entry)
-        rows = []
-        for entries in merchants.values():
-            entries.sort(key=lambda e: e.record["time"])
-            for period, group in _series(entries):
-                days, months = (365, 12) if period == "yearly" else (30, 1)
-                last = group[-1]
-                last_ts = last.record["time"]
-                active = now_ts - last_ts <= 1.5 * days * DAY
-                if not active and not include_inactive:
-                    continue
-                price, code = _price(last)
-                changed = next(
-                    (i for i in range(len(group) - 1, 0, -1)
-                     if _price(group[i - 1]) != (price, code)), None
-                )
-                value = convert_to(to_units(abs(last.record["amount"])), last.currency, lookup)
-                rows.append({
-                    "merchant": last.record.get("description"),
-                    "category": last.category,
-                    "period": period,
-                    "payments": len(group),
-                    "price": to_units(price),
-                    "currencyCode": code,
-                    "previousPrice": (
-                        to_units(_price(group[changed - 1])[0]) if changed else None
-                    ),
-                    "priceChangedAt": (
-                        _day(group[changed].record["time"]) if changed else None
-                    ),
-                    "firstDate": _day(group[0].record["time"]),
-                    "lastDate": _day(last_ts),
-                    "nextExpected": _day(last_ts + days * DAY) if active else None,
-                    "active": active,
-                    "monthlyUah": None if value is None else round(value / months, 2),
-                })
-        rows.sort(key=lambda r: r["monthlyUah"] or 0, reverse=True)
-        return to_json({
-            "monthlyTotalUah": round(
-                sum(r["monthlyUah"] or 0 for r in rows if r["active"]), 2
-            ),
-            "recurring": rows,
-        })
+        return bank_json(recurring(
+            store, rate_lookup(store.load_currency_rates()),
+            _select_accounts(store, accounts), int(client.now()), include_inactive,
+        ))
 
     @mcp.tool(
         name="compare_months",
@@ -245,10 +457,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         annotations=_READ_ONLY,
     )
     async def compare_months(
-        month: Annotated[str | None, Field(
-            pattern=r"^20\d\d-(0[1-9]|1[0-2])$",
-            description="Місяць YYYY-MM (по замовчуванню — поточний)",
-        )] = None,
+        month: Annotated[str | None, _MONTH] = None,
         baseline_months: Annotated[int, Field(ge=1, le=12, description=(
             "Зі скількома попередніми місяцями порівнювати (по замовчуванню 3)"
         ))] = 3,
@@ -260,93 +469,33 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         ))] = 15,
         accounts: Annotated[str, _ACCOUNTS] = "all",
     ) -> str:
-        now_ts = int(client.now())
-        month = month or _day(now_ts)[:7]
-        target = int(month[:4]) * 12 + int(month[5:]) - 1
-        start, end = _month_start(target), _month_start(target + 1)
-        if start > now_ts:
-            raise ToolError("month у майбутньому")
-        elapsed = min(now_ts + 1, end) - start
-        incomplete = now_ts < end
-
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
-        selected = _select_accounts(store, accounts)
-        stats = store.stats()
-        oldest = min(
-            (stats[a]["oldest"] for a in selected if stats[a]["oldest"] is not None),
-            default=now_ts,
-        )
-        # {місяць: [початок, кінець)} — лише місяці, які кеш покриває від початку.
-        spans = {target: (start, start + elapsed)}
-        for index in range(target - baseline_months, target):
-            lo, hi = _month_start(index), _month_start(index + 1)
-            if lo >= oldest:
-                spans[index] = (lo, min(hi, lo + elapsed) if incomplete else hi)
-        baseline = len(spans) - 1
-
-        current: dict[str, float] = defaultdict(float)
-        previous: dict[str, float] = defaultdict(float)
-        samples = defaultdict(list)
-        candidates = []
-        skipped = 0
-        for entry in load_entries(store, selected, _month_start(min(spans)), end - 1):
-            if entry.own_transfer or (entry.record.get("amount") or 0) >= 0:
-                continue
-            ts = entry.record["time"]
-            index = next((i for i, (lo, hi) in spans.items() if lo <= ts < hi), None)
-            if index is None:
-                continue
-            value = convert_to(to_units(-entry.record["amount"]), entry.currency, lookup)
-            if value is None:
-                skipped += 1
-                continue
-            key = group_key(entry, group_by)
-            if index == target:
-                current[key] += value
-                candidates.append((value, entry))
-            else:
-                previous[key] += value
-                samples[entry.category].append(value)
-
-        def compared(now_sum: float, before_sum: float) -> dict:
-            average = before_sum / baseline if baseline else None
-            return {
-                "current": round(now_sum, 2),
-                "average": None if average is None else round(average, 2),
-                "change": None if average is None else round(now_sum - average, 2),
-                "changePercent": (
-                    round((now_sum / average - 1) * 100, 1) if average else None
-                ),
-            }
-
-        groups = [
-            {"group": key, **compared(current.get(key, 0), previous.get(key, 0))}
-            for key in current.keys() | previous.keys()
-        ]
-        groups.sort(key=lambda g: (
-            -abs(g["change"] if g["change"] is not None else g["current"]), g["group"]
+        return bank_json(compare(
+            store, rate_lookup(store.load_currency_rates()),
+            _select_accounts(store, accounts), int(client.now()),
+            month, baseline_months, group_by, top,
         ))
-        unusual = [
-            {
-                "date": _day(entry.record["time"]),
-                "description": entry.record.get("description"),
-                "category": entry.category,
-                "amountUah": value,
-                "categoryMedian": round(median(samples[entry.category]), 2),
-            }
-            for value, entry in sorted(candidates, key=lambda c: -c[0])
-            if len(samples[entry.category]) >= _UNUSUAL_MIN_SAMPLES
-            and value >= _UNUSUAL_RATIO * median(samples[entry.category])
-        ]
-        return to_json({
-            "month": month,
-            "incomplete": incomplete,
-            "baselineMonths": [
-                f"{i // 12}-{i % 12 + 1:02d}" for i in sorted(spans) if i != target
-            ],
-            "transactionsSkippedNoRate": skipped,
-            "total": compared(sum(current.values()), sum(previous.values())),
-            "groups": groups[:top],
-            "unusual": unusual[:10],
-        })
+
+    @mcp.tool(
+        name="get_financial_summary",
+        title="Фінансовий підсумок місяця",
+        description=(
+            "Один виклик замість кількох: підсумок місяця за Києвом із локального "
+            "кешу — надходження (разом із поверненнями), витрати, net, частка "
+            "заощаджень, топ-категорії, порівняння із середнім за 3 попередні "
+            "місяці, нетипові платежі, регулярні платежі та повнота даних "
+            "(data.warnings). Суми в гривнях, власні перекази не враховуються. "
+            "Починай з нього; деталі — в analyze_spending, compare_months, "
+            "find_recurring, read_cache."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def get_financial_summary(
+        month: Annotated[str | None, _MONTH] = None,
+        accounts: Annotated[str, _ACCOUNTS] = "all",
+    ) -> str:
+        store = CacheStore(config.cache_dir)
+        return bank_json(summary(
+            store, rate_lookup(store.load_currency_rates()),
+            _select_accounts(store, accounts), int(client.now()), month,
+        ))

@@ -24,7 +24,7 @@ from monobank_mcp.tools.common import project_transaction, rate_lookup, to_json
 CSV_COLUMNS = [
     "id", "account", "time", "timeIso", "description", "mcc", "category",
     "hold", "currencyCode", "operationCurrencyCode", "amountMinor", "amount",
-    "amountUah", "amountUnit", "ownTransfer",
+    "amountUah", "amountUnit", "ownTransfer", "transferMatch",
 ]
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EXT_BY_FORMAT = {"csv": ".csv", "json": ".json"}
@@ -107,6 +107,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 entry.record, entry.account, entry.currency, lookup, entry.category
             )
             row["ownTransfer"] = entry.own_transfer
+            row["transferMatch"] = entry.transfer
             rows.append(row)
         rows.sort(key=lambda r: (r.get("account") or "", r.get("time") or 0))
 

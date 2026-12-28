@@ -17,7 +17,7 @@ from monobank_mcp.config import Config
 from monobank_mcp.ledger import Entry, load_entries
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import (
-    KYIV, parse_period, rate_lookup, convert_to, to_json, to_units,
+    KYIV, bank_json, convert_to, parse_period, rate_lookup, to_units,
 )
 
 
@@ -35,6 +35,77 @@ def group_key(entry: Entry, group_by: str) -> str:
         return "—"
     iso = datetime.fromtimestamp(ts, KYIV).strftime("%Y-%m-%d")
     return iso if group_by == "day" else iso[:7]
+
+
+def spending(
+    store: CacheStore, lookup: dict, selected: list[str],
+    since_ts: int | None = None, until_ts: int | None = None,
+    group_by: str = "category", top: int = 10, currency: int = 980,
+    include_own_transfers: bool = False,
+) -> dict:
+    total_in = 0
+    total_out = 0
+    groups: dict[str, dict] = defaultdict(
+        lambda: {"sum": 0, "count": 0}
+    )
+    skipped = 0
+    own_transfers = 0
+    possible = 0
+    considered = 0
+
+    for entry in load_entries(store, selected, since_ts, until_ts):
+        if entry.own_transfer and not include_own_transfers:
+            own_transfers += 1
+            continue
+        possible += entry.transfer == "possible"
+        value = convert_to(entry.record.get("amount"), entry.currency, lookup, currency)
+        if value is None:
+            skipped += 1
+            continue
+        considered += 1
+        if value > 0:
+            total_in += value
+        elif value < 0:
+            total_out += value
+            key = group_key(entry, group_by)
+            groups[key]["sum"] += value
+            groups[key]["count"] += 1
+
+    ranked = sorted(
+        groups.items(), key=lambda kv: abs(kv[1]["sum"]), reverse=True
+    )[:top]
+    return {
+        "currency": currency,
+        "period": {"since": since_ts, "until": until_ts},
+        "transactionsConsidered": considered,
+        "transactionsSkippedNoRate": skipped,
+        "ownTransfersExcluded": own_transfers,
+        "possibleOwnTransfers": possible,
+        "totals": {
+            "totalIn": to_units(total_in),
+            "totalOut": to_units(total_out),
+            "net": to_units(total_in + total_out),
+        },
+        "groupBy": group_by,
+        "top": [
+            {
+                "group": key,
+                "count": entry["count"],
+                "sum": to_units(entry["sum"]),
+            }
+            for key, entry in ranked
+        ],
+        "note": (
+            "totalOut — від'ємна сума витрат; sum у групах теж від'ємні. "
+            "Повернення теж входять у totalIn. possibleOwnTransfers > 0: сумнівні "
+            "перекази між своїми (transferMatch='possible' у read_cache) пораховані "
+            "як витрати/надходження — попроси користувача підтвердити. "
+            "Власні перекази впізнаються, "
+            "лише якщо обидва рахунки є в кеші. transactionsSkippedNoRate > 0: "
+            "виклич get_currency_rates, а якщо не допомогло — "
+            "crawl_transactions (невідома валюта рахунку)."
+        ),
+    }
 
 
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
@@ -100,62 +171,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         store = CacheStore(config.cache_dir)
         lookup = rate_lookup(store.load_currency_rates())
 
-        total_in = 0.0
-        total_out = 0.0
-        groups: dict[str, dict] = defaultdict(
-            lambda: {"sum": 0.0, "count": 0}
-        )
-        skipped = 0
-        own_transfers = 0
-        considered = 0
-
-        for entry in load_entries(store, _select_accounts(store, accounts), since_ts, until_ts):
-            if entry.own_transfer and not include_own_transfers:
-                own_transfers += 1
-                continue
-            value = convert_to(
-                to_units(entry.record.get("amount")), entry.currency, lookup, currency
-            )
-            if value is None:
-                skipped += 1
-                continue
-            considered += 1
-            if value > 0:
-                total_in += value
-            elif value < 0:
-                total_out += value
-                key = group_key(entry, group_by)
-                groups[key]["sum"] += value
-                groups[key]["count"] += 1
-
-        ranked = sorted(
-            groups.items(), key=lambda kv: abs(kv[1]["sum"]), reverse=True
-        )[:top]
-        return to_json({
-            "currency": currency,
-            "period": {"since": since_ts, "until": until_ts},
-            "transactionsConsidered": considered,
-            "transactionsSkippedNoRate": skipped,
-            "ownTransfersExcluded": own_transfers,
-            "totals": {
-                "totalIn": round(total_in, 2),
-                "totalOut": round(total_out, 2),
-                "net": round(total_in + total_out, 2),
-            },
-            "groupBy": group_by,
-            "top": [
-                {
-                    "group": key,
-                    "count": entry["count"],
-                    "sum": round(entry["sum"], 2),
-                }
-                for key, entry in ranked
-            ],
-            "note": (
-                "totalOut — від'ємна сума витрат; sum у групах теж від'ємні. "
-                "Повернення теж входять у totalIn. Власні перекази впізнаються, "
-                "лише якщо обидва рахунки є в кеші. transactionsSkippedNoRate > 0: "
-                "виклич get_currency_rates, а якщо не допомогло — "
-                "crawl_transactions (невідома валюта рахунку)."
-            ),
-        })
+        return bank_json(spending(
+            store, lookup, _select_accounts(store, accounts), since_ts, until_ts,
+            group_by, top, currency, include_own_transfers,
+        ))

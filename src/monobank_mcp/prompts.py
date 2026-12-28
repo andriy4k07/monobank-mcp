@@ -26,13 +26,14 @@ def register(mcp: MCPServer) -> None:
         return f"""Проведи аудит витрат за {month} за даними monobank.
 
 Крокі:
-1. Перевір стан локального кешу через cache_status — чи покритий {month}.
-2. Якщо даних бракує або вони застарілі, виклич crawl_transactions з
-   без параметрів: завантажиться лише нове.
+1. Почни з get_financial_summary (month={month}): у ньому підсумки, топ-категорії,
+   порівняння, нетипові та регулярні платежі й повнота даних (data.warnings).
+2. Якщо даних бракує або вони застарілі, виклич crawl_transactions
+   без параметрів: завантажиться лише нове. Стан кешу — cache_status.
 3. Виклич get_currency_rates, щоб конвертація сум у гривні спиралася на свіжий курс.
-4. Порахуй структуру витрат аналізом analyze_spending (since={month}-01,
+4. За потреби деталізуй структуру витрат через analyze_spending (since={month}-01,
    до кінця місяця, group_by=category, top=15) і перевір динаміку
-   group_by=day — чи є аномальні дні. Зміни проти попередніх місяців і
+   group_by=day — чи є аномальні дні. Повні зміни проти попередніх місяців і
    нетипові платежі дає compare_months (month={month}), підписки — find_recurring.
 5. Підозрілі або найбільші транзакції переглянь через read_cache
    (direction=expense, sort=amount) та get_statement для точного вікна.
