@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+.eggs/
+uv.lock
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Runtime artifacts
+server.log
+stderr.log
+
+# Monobank local cache and export (якщо вказано шлях у межах репозиторію)
+.monobank-cache/
+cache/
+exports/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# claude
+.claude/
+
+
+# Local secrets (docker compose)
+.env
+
+# graphify artifacts (fully untracked)
+graphify-out/
