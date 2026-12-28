@@ -76,6 +76,18 @@ async def test_all_tools_registered(tmp_path):
         )
 
 
+# ------------------------------------------------------- описи (QC 2026-12-28)
+
+
+async def test_statement_description_matches_hour_tolerance(tmp_path):
+    """D-4: локальна межа — STATEMENT_MAX_PERIOD_SECONDS = 31 доба + 1 година
+    (config.py), тож опис інструмента має це казати, як і docs/tools-reference.md."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    desc = tools["get_statement"].description
+    assert "не довше 31 доби" in desc
+    assert "31 доба + 1 година" in desc
+
+
 # ------------------------------------------------------------ get_client_info
 
 
