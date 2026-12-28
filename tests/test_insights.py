@@ -163,6 +163,12 @@ def test_period_of_survives_one_skipped_payment():
     assert _period_of([t, t + 30 * DAY, t + 90 * DAY]) == "monthly"
     assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY]) == "monthly"
     assert _period_of([t, t + 365 * DAY, t + 1095 * DAY]) == "yearly"
+    # Довга серія терпить один довільний збій.
+    assert _period_of([t + d * DAY for d in (0, 30, 60, 90, 130)]) == "monthly"
+    # Коротка — лише пропуск: випадкові покупки не підписка.
+    assert _period_of([t, t + 29 * DAY, t + 36 * DAY]) is None
+    assert _period_of([t, t + 60 * DAY, t + 120 * DAY]) is None
+    assert _period_of([t, t + 730 * DAY]) is None
     # Два пропуски — уже не графік.
     assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY,
                        t + 180 * DAY]) is None
