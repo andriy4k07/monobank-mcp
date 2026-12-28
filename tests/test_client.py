@@ -210,6 +210,48 @@ async def test_429_without_retry_after_outlasts_documented_limit(tmp_path):
 # ------------------------------------------------- липкі 429: темп і cooldown
 
 
+def _caplog_warnings(caplog):
+    import logging
+
+    return caplog.at_level(logging.WARNING, logger="monobank_mcp.client")
+
+
+async def test_failure_logs_carry_window_context(tmp_path, caplog):
+    """Wave1 §9.4: рядок про 400 мусить містити masked account, dateFrom/To,
+    номер спроби та HTTP-статус — інакше вікна невідновні з лога."""
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, _ = handler_for((400, {"error": BODY_SECRET_MARKER}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with _caplog_warnings(caplog):
+        with pytest.raises(SafeError):
+            await client.get_statement("acct-uah-01", 1000, 2000)
+    text = caplog.text
+    assert "account=acct***" in text
+    assert "dateFrom=1000" in text and "dateTo=2000" in text
+    assert "attempt=1/6" in text and "HTTP 400" in text
+    assert TOKEN not in text and BODY_SECRET_MARKER not in text
+    assert "acct-uah-01" not in text  # повний id у логи не пишеться
+    await client.aclose()
+
+
+async def test_429_logs_show_every_attempt_window_and_status(tmp_path, caplog):
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    with _caplog_warnings(caplog):
+        with pytest.raises(SafeError):
+            await client.get_statement("acct-usd-02", 111, 222)
+    text = caplog.text
+    for i in range(1, MonobankClient.MAX_ATTEMPTS + 1):
+        assert f"attempt={i}/{MonobankClient.MAX_ATTEMPTS}" in text
+    assert "account=acct***" in text
+    assert "dateFrom=111" in text and "dateTo=222" in text
+    assert "HTTP 429" in text and "systemic 429" in text
+    assert TOKEN not in text
+    await client.aclose()
+
+
 async def test_sticky_429_doubles_request_interval(tmp_path):
     """Дві поспіль 429 подвоюють крок bucket; успіх скидає серію."""
     cfg = make_config(tmp_path, fixtures=False)
