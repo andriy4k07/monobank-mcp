@@ -116,7 +116,7 @@ def test_load_config_defaults(monkeypatch):
     assert token_of(cfg) == "token-123"
     assert cfg.base_url == DEFAULT_BASE_URL == "https://api.monobank.ua"
     assert cfg.mask_pii is True
-    assert cfg.request_interval == 0.5
+    assert cfg.request_interval == 1.0
     assert cfg.empty_stop == 12
     assert cfg.timeout == 20
     assert cfg.page_limit == 500

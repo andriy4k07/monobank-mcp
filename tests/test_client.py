@@ -9,7 +9,7 @@ import os
 import httpx
 import pytest
 
-from monobank_mcp.client import MonobankClient, SafeError
+from monobank_mcp.client import MonobankClient, SafeError, rate_limit_cooldown_remaining
 
 from conftest import DAY, NOW, FakeClock, make_client, make_config
 
@@ -204,4 +204,82 @@ async def test_429_without_retry_after_outlasts_documented_limit(tmp_path):
     assert excinfo.value.code == "RATE_LIMITED"
     # Джиттер у тестах завжди 1.5; у найгіршому випадку він 0.5.
     assert sum(clock.sleeps) / 1.5 * 0.5 > 60
+    await client.aclose()
+
+
+# ------------------------------------------------- липкі 429: темп і cooldown
+
+
+async def test_sticky_429_doubles_request_interval(tmp_path):
+    """Дві поспіль 429 подвоюють крок bucket; успіх скидає серію."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    handler, _ = handler_for(
+        (429, None, {}), (429, None, {}), (200, [], {}),  # перший крок: x2
+        (429, None, {}), (429, None, {}), (200, [], {}),  # другий крок: x2
+    )
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 2.0
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 4.0
+    await client.aclose()
+
+
+async def test_non_consecutive_429_do_not_raise_interval(tmp_path):
+    """Успіх між 429 перериває серію: подвоєння не було."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {}), (200, [], {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 1.0
+    await client.aclose()
+
+
+async def test_adaptive_interval_respects_cap(tmp_path):
+    """Подвоєння липких 429 зупиняються на стелі 10 с."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    replies = [(429, None, {}), (429, None, {}), (200, [], {})] * 6
+    handler, _ = handler_for(*replies)
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    for _ in range(6):
+        assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 10.0  # 2,4,8,10 — і стеля
+    await client.aclose()
+
+
+async def test_systemic_429_arms_global_cooldown(tmp_path):
+    """Фінальний RATE_LIMITED змушує наступний запит почекати ~300 с."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler_down, _ = handler_for((429, None, {}))
+    client1 = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler_down))
+    with pytest.raises(SafeError) as excinfo:
+        await client1.get_client_info()
+    assert excinfo.value.code == "RATE_LIMITED"
+    await client1.aclose()
+
+    handler_ok, calls = handler_for((200, {"accounts": []}, {}))
+    client2 = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler_ok))
+    assert await client2.get_client_info() == {"accounts": []}
+    assert len(calls) == 1
+    # Sleep був саме глобальним cooldown'ом (300 с), а не сном у черзі.
+    assert 300.0 in clock.sleeps
+    await client2.aclose()
+
+
+async def test_successful_429_recovery_leaves_no_cooldown(tmp_path):
+    """429, переможений backoff'ом, cooldown не вмикає — лише серії-фінали."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {"Retry-After": "1"}), (200, [], {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert rate_limit_cooldown_remaining(clock.now()) == 0.0
     await client.aclose()
