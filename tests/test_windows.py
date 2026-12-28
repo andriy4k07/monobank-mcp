@@ -291,6 +291,73 @@ async def test_crawl_non_rejected_safeerror_still_propagates(tmp_path):
     assert excinfo.value.code == "RATE_LIMITED"
 
 
+# ---------------------------------- інкремент над відбитим 400-хвостом (F2/T-01)
+
+
+class TailRejectBank(FakeBank):
+    """Банк 400-ить кожне вікно, що зачіпає (reject_above, ...] — clock skew хоста
+    чи регресія API (сцена confirm/probe_f2.py з QC-реєстру 28.12)."""
+
+    def __init__(self, txs=(), cap: int = 500, *, reject_above: int) -> None:
+        super().__init__(txs, cap)
+        self.reject_above = reject_above
+        self.rejected_calls = 0
+
+    async def get_statement(self, account, from_ts, to_ts):
+        if to_ts > self.reject_above:
+            self.rejected_calls += 1
+            raise SafeError("BANK_REJECTED_REQUEST", "HTTP 400 (хвіст відбитий)")
+        return await super().get_statement(account, from_ts, to_ts)
+
+
+def seed_covered(tmp_path, *, coverage_end: int) -> CacheStore:
+    """Кеш після успішного краулу: coverage [(NOW-210d, coverage_end)] і
+    synced_to=coverage_end — старі підтвердження вже є, хвіст ще ні."""
+    store = CacheStore(str(tmp_path))
+    store.add_records(
+        "acct",
+        [tx("old1", NOW - 200 * DAY), tx("old2", NOW - 60 * DAY)],
+        confirmed=[(NOW - 210 * DAY, coverage_end)],
+        settled_before=NOW,
+    )
+    store.mark_crawled("acct", stop_reason="empty_stop", synced_to=coverage_end)
+    return store
+
+
+async def test_incremental_all_400_tail_does_not_move_synced(tmp_path):
+    """Регресія F2: інкремент, де банк відбиває 400 УСІ нові вікна, не повинен
+    робити synced_to=now — інакше cache_status бреше про повну синхронізацію."""
+    coverage_end = NOW - 35 * DAY
+    store = seed_covered(tmp_path, coverage_end=coverage_end)
+    result = await crawl(TailRejectBank(reject_above=coverage_end), store)
+    assert result["count"] == 0
+    assert result["stopReason"] == "incremental"
+    assert result["rejectedRanges"], "400-хвіст має бути зафіксований"
+    assert store.synced_to("acct") == coverage_end  # НЕ now
+
+
+async def test_incremental_empty_tail_still_moves_synced(tmp_path):
+    """Регресія-захист: звичайний тихий інкремент («підтверджено порожньо»)
+    мусить і далі рухати synced_to — 400-хвіст тут ні при чому."""
+    store = seed_covered(tmp_path, coverage_end=NOW - 35 * DAY)
+    result = await crawl(FakeBank(), store)
+    assert result["stopReason"] == "incremental"
+    assert store.synced_to("acct") == NOW
+
+
+async def test_incremental_rejected_run_keeps_incremental_stop(tmp_path):
+    """T-01: гард `not incremental` — інкремент на 2+ поспіль повністю відбитих
+    вікнах лишає stopReason='incremental' (floor-stop — лише не-інкремент)
+    і не крутиться нескінченно."""
+    coverage_end = NOW - 70 * DAY
+    store = seed_covered(tmp_path, coverage_end=coverage_end)
+    bank = TailRejectBank(reject_above=coverage_end)
+    result = await crawl(bank, store)
+    assert result["stopReason"] == "incremental"  # не reached_data_floor
+    assert len(bank.calls) + bank.rejected_calls < 100  # запити обмежені
+    assert store.synced_to("acct") == coverage_end
+
+
 # ----------------------------------------------------------------- сховище
 
 

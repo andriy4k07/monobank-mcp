@@ -203,7 +203,12 @@ async def crawl_account(
     total_added = 0
     oldest: int | None = None
     truncated = False
-    any_confirmed = bool(covered)
+    # Старий coverage доводить лише СТАРЕ: у інкременті synced_to рухають
+    # підтвердження лише у НОВИХ спанах — вікнах вище coverage_top (F2: інакше
+    # 400-хвіст без жодного підтвердженого вікна видавав повну синхронізацію).
+    # Порожня відповідь банку так само «підтверджено порожньо», як і раніше.
+    coverage_top = max((end for _, end in covered), default=None)
+    any_confirmed = False
     rejected_ranges: list[tuple[int, int]] = []
     reached = lower  # докуди дійшли, якщо цикл не обірветься
 
@@ -223,7 +228,12 @@ async def crawl_account(
             truncated = truncated or window_truncated
             # Stale-hold purge і coverage лише для прочитаного повністю.
             confirmed = [] if window_truncated else _subtract((frm, to), rejected)
-            any_confirmed = any_confirmed or bool(confirmed)
+            if confirmed and (
+                not incremental or coverage_top is None or to > coverage_top
+            ):
+                # У інкременті рахуємо лише підтвердження над старим coverage:
+                # докачані дірки нижче не доводять, що хвіст до until прочитаний.
+                any_confirmed = True
             total_added += store.add_records(  # checkpoint після вікна
                 account, items,
                 confirmed=confirmed,
