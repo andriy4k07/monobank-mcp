@@ -15,7 +15,7 @@ from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
 from monobank_mcp.ledger import load_entries
 from monobank_mcp.tools.common import (
-    bank_json, parse_mcc_filter, parse_period, rate_lookup, split_csv, to_json,
+    bank_json, parse_mcc_filter, parse_period, load_rates, split_csv, to_json,
     project_transaction,
 )
 
@@ -68,8 +68,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "(одне число або список через кому), query — текст в описі, limit і sort ('time' — новіші "
             "перші, 'amount' — за модулем суми). Кожний рядок містить amountMinor "
             "(копійки валюти рахунку), amount (одиниці валюти) та amountUah з "
-            "amountUnit='UAH' (гривні за останнім кешованим курсом "
-            "get_currency_rates; без знімка — None), category (з урахуванням "
+            "amountUnit='UAH' (гривні за курсом НБУ на дату операції, де його немає — за останнім "
+            "курсом get_currency_rates; без знімка — None), category (з урахуванням "
             "власних правил), ownTransfer (переказ між своїми рахунками) та transferMatch "
             "('iban', 'pair', 'possible' — сумнівний, не виключається, або None). Каталог кешу — "
             "MONOBANK_CACHE_DIR."
@@ -116,7 +116,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError(str(exc)) from None
 
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
+        rates = load_rates(store)
         rows: list[dict] = []
         needle = (query or "").casefold()
         for entry in load_entries(store, _select_accounts(store, accounts), since_ts, until_ts):
@@ -131,7 +131,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             if needle not in str(record.get("description") or "").casefold():
                 continue
             row = project_transaction(
-                record, entry.account, entry.currency, lookup, entry.category
+                record, entry.account, entry.currency, rates, entry.category
             )
             row["ownTransfer"] = entry.own_transfer
             row["transferMatch"] = entry.transfer

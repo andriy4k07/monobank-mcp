@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
+
+from monobank_mcp.cache import CacheStore
 
 # Символи основних валют monobank.
 CURRENCY_SYMBOLS = {980: "₴", 840: "$", 978: "€"}
@@ -121,7 +124,7 @@ def to_units(minor) -> float | None:
     return round(minor / 100.0, 2)
 
 
-def _positive_rate(value) -> Decimal | None:
+def positive_rate(value) -> Decimal | None:
     """Додатне число-курс або None (bool не є курсом)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -149,10 +152,10 @@ def rate_lookup(rates: list[dict]) -> dict[int, Decimal]:
             continue
         if entry.get("currencyCodeB") != UAH:
             continue  # курси до UAH дають лише пари A/UAH
-        rate = _positive_rate(entry.get("rateCross"))
+        rate = positive_rate(entry.get("rateCross"))
         if rate is None:
-            buy = _positive_rate(entry.get("rateBuy"))
-            sell = _positive_rate(entry.get("rateSell"))
+            buy = positive_rate(entry.get("rateBuy"))
+            sell = positive_rate(entry.get("rateSell"))
             if buy is not None and sell is not None:
                 rate = (buy + sell) / 2
             else:
@@ -160,6 +163,37 @@ def rate_lookup(rates: list[dict]) -> dict[int, Decimal]:
         if rate is not None:
             lookup[code] = rate
     return lookup
+
+
+def kyiv_day(ts: int) -> str:
+    return datetime.fromtimestamp(ts, KYIV).strftime("%Y-%m-%d")
+
+
+@dataclass(slots=True)
+class Rates:
+    """Курси до гривні: latest — останній знімок monobank, daily — НБУ за днями."""
+
+    latest: dict[int, Decimal]
+    daily: dict[str, dict[int, Decimal]]
+
+    def at(self, ts) -> dict[int, Decimal]:
+        """Курси на день операції; де НБУ немає — останній курс monobank."""
+        day = self.daily.get(kyiv_day(ts)) if isinstance(ts, int) else None
+        return {**self.latest, **day} if day else self.latest
+
+    def is_estimate(self, ts, *codes: int | None) -> bool:
+        """Чи конвертація між codes спирається на останній курс замість денного."""
+        if len(set(codes)) == 1:
+            return False
+        day = self.daily.get(kyiv_day(ts), {}) if isinstance(ts, int) else {}
+        return any(code != UAH and code not in day for code in codes)
+
+
+def load_rates(store: CacheStore) -> Rates:
+    daily: dict[str, dict[int, Decimal]] = {}
+    for code, day, rate in store.load_nbu_rates():
+        daily.setdefault(day, {})[code] = Decimal(rate)
+    return Rates(rate_lookup(store.load_currency_rates()), daily)
 
 
 def round_minor(value: Decimal) -> int:
@@ -185,7 +219,7 @@ def project_transaction(
     record: dict,
     account: str,
     account_currency: int | None,
-    lookup: dict[int, Decimal],
+    rates: Rates,
     category: str,
 ) -> dict:
     """Запис витягу -> рядок кешу з копіями в minor-одиницях та одиницях."""
@@ -211,6 +245,8 @@ def project_transaction(
         "commissionMinor": record.get("commissionRate"),
         "cashbackMinor": record.get("cashbackAmount"),
     }
-    row["amountUah"] = to_units(convert_to(record.get("amount"), account_currency, lookup))
+    row["amountUah"] = to_units(convert_to(
+        record.get("amount"), account_currency, rates.at(time_ts)
+    ))
     row["amountUnit"] = "UAH"
     return row

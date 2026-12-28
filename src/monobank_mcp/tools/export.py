@@ -19,7 +19,7 @@ from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
 from monobank_mcp.ledger import load_entries
 from monobank_mcp.tools.cache import _select_accounts
-from monobank_mcp.tools.common import project_transaction, rate_lookup, to_json
+from monobank_mcp.tools.common import project_transaction, load_rates, to_json
 
 CSV_COLUMNS = [
     "id", "account", "time", "timeIso", "description", "mcc", "category",
@@ -100,11 +100,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError("шлях поза каталогом вигрузок — відхилено")
 
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
+        rates = load_rates(store)
         rows: list[dict] = []
         for entry in load_entries(store, _select_accounts(store, accounts)):
             row = project_transaction(
-                entry.record, entry.account, entry.currency, lookup, entry.category
+                entry.record, entry.account, entry.currency, rates, entry.category
             )
             row["ownTransfer"] = entry.own_transfer
             row["transferMatch"] = entry.transfer

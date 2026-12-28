@@ -13,13 +13,35 @@ from monobank_mcp.cache import CacheStore
 from monobank_mcp.client import MonobankClient, SafeError
 from monobank_mcp.config import Config
 from monobank_mcp.crawler import crawl_account
-from monobank_mcp.tools.common import parse_bound, split_csv, to_json
+from monobank_mcp.tools.common import UAH, kyiv_day, parse_bound, split_csv, to_json
+from monobank_mcp.tools.currency import CURRENCY_ALPHA, nbu_by_day
 
 
 # Збій не конкретного рахунку, а зв'язку чи токена: решта рахунків теж впаде.
 _SYSTEMIC_ERRORS = frozenset(
     {"RATE_LIMITED", "NETWORK_ERROR", "BANK_UNAVAILABLE", "TOKEN_REJECTED"}
 )
+
+
+async def refresh_nbu_rates(client: MonobankClient, store: CacheStore) -> str:
+    """Дочитує курси НБУ від найстарішої операції до сьогодні; "ok" або текст помилки."""
+    stats = store.stats().values()
+    oldest = min((s["oldest"] for s in stats if s["oldest"] is not None), default=None)
+    if oldest is None:
+        return "ok"
+    first, today = kyiv_day(oldest), kyiv_day(int(client.now()))
+    # USD і EUR — завжди: у них analyze_spending рахує й гривневі рахунки.
+    for code in sorted({840, 978} | {s["currencyCode"] for s in stats} - {UAH, None}):
+        saved_first, saved_last = store.nbu_span(code)
+        if code not in CURRENCY_ALPHA or (saved_first and saved_first <= first and saved_last >= today):
+            continue
+        start = saved_last if saved_first and saved_first <= first else first
+        try:
+            raw = await client.get_nbu_rates(CURRENCY_ALPHA[code], start, today)
+        except SafeError as exc:
+            return str(exc)
+        store.save_nbu_rates(code, nbu_by_day(raw, code))
+    return "ok"
 
 
 async def crawl_accounts(
@@ -98,6 +120,7 @@ async def crawl_accounts(
                 break
     return {
         "accounts": results,
+        "nbuRates": await refresh_nbu_rates(client, store),
         "cacheDir": config.cache_dir,
         "pageLimit": config.page_limit,
         "note": (

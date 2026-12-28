@@ -17,7 +17,7 @@ from monobank_mcp.config import Config
 from monobank_mcp.ledger import Entry, load_entries
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import (
-    KYIV, bank_json, convert_to, parse_period, rate_lookup, to_units,
+    KYIV, Rates, bank_json, convert_to, load_rates, parse_period, to_units,
 )
 
 
@@ -38,7 +38,7 @@ def group_key(entry: Entry, group_by: str) -> str:
 
 
 def spending(
-    store: CacheStore, lookup: dict, selected: list[str],
+    store: CacheStore, rates: Rates, selected: list[str],
     since_ts: int | None = None, until_ts: int | None = None,
     group_by: str = "category", top: int = 10, currency: int = 980,
     include_own_transfers: bool = False,
@@ -52,17 +52,20 @@ def spending(
     own_transfers = 0
     possible = 0
     considered = 0
+    estimated = 0
 
     for entry in load_entries(store, selected, since_ts, until_ts):
         if entry.own_transfer and not include_own_transfers:
             own_transfers += 1
             continue
         possible += entry.transfer == "possible"
-        value = convert_to(entry.record.get("amount"), entry.currency, lookup, currency)
+        ts = entry.record.get("time")
+        value = convert_to(entry.record.get("amount"), entry.currency, rates.at(ts), currency)
         if value is None:
             skipped += 1
             continue
         considered += 1
+        estimated += rates.is_estimate(ts, entry.currency, currency)
         if value > 0:
             total_in += value
         elif value < 0:
@@ -79,6 +82,7 @@ def spending(
         "period": {"since": since_ts, "until": until_ts},
         "transactionsConsidered": considered,
         "transactionsSkippedNoRate": skipped,
+        "transactionsAtLatestRate": estimated,
         "ownTransfersExcluded": own_transfers,
         "possibleOwnTransfers": possible,
         "totals": {
@@ -103,7 +107,9 @@ def spending(
             "Власні перекази впізнаються, "
             "лише якщо обидва рахунки є в кеші. transactionsSkippedNoRate > 0: "
             "виклич get_currency_rates, а якщо не допомогло — "
-            "crawl_transactions (невідома валюта рахунку)."
+            "crawl_transactions (невідома валюта рахунку). "
+            "transactionsAtLatestRate — для цих операцій немає курсу НБУ на їхню "
+            "дату, взято останній курс monobank; crawl_transactions дозавантажить."
         ),
     }
 
@@ -120,7 +126,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "інакше категорія за MCC), 'mcc' (сирий MCC-код), 'merchant' (опис транзакції), "
             "'day' (YYYY-MM-DD) або 'month' (YYYY-MM), обидва за Києвом. Суми — у одиницях "
             "валюти currency (980 гривня за замовчуванням; 840/978 — за "
-            "останнім кешованим курсом get_currency_rates, без знімка "
+            "курсом НБУ на дату операції, інакше останнім із get_currency_rates; без курсу "
             "іноземні суми не конвертуються і не враховуються). Від'ємні "
             "суми — витрати, додатні — надходження. Групи відсортовані за "
             "модулем суми, найбільші попереду. Перекази між власними рахунками "
@@ -169,9 +175,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError(str(exc)) from None
 
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
+        rates = load_rates(store)
 
         return bank_json(spending(
-            store, lookup, _select_accounts(store, accounts), since_ts, until_ts,
+            store, rates, _select_accounts(store, accounts), since_ts, until_ts,
             group_by, top, currency, include_own_transfers,
         ))

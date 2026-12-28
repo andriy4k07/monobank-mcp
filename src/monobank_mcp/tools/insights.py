@@ -22,7 +22,7 @@ from monobank_mcp.ledger import DAY, TRANSFER_MCC, load_entries
 from monobank_mcp.tools.analytics import group_key, spending
 from monobank_mcp.tools.cache import _select_accounts, account_status
 from monobank_mcp.tools.common import (
-    KYIV, bank_json, convert_to, parse_period, rate_lookup, round_minor,
+    KYIV, Rates, bank_json, convert_to, load_rates, parse_period, round_minor,
     to_units,
 )
 
@@ -93,7 +93,7 @@ def _series(entries: list) -> list[tuple[str, list]]:
 
 
 def recurring(
-    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    store: CacheStore, rates: Rates, selected: list[str], now_ts: int,
     include_inactive: bool = False,
 ) -> dict:
     merchants = defaultdict(list)
@@ -116,7 +116,7 @@ def recurring(
                 (i for i in range(len(group) - 1, 0, -1)
                  if _price(group[i - 1]) != (price, code)), None
             )
-            value = convert_to(abs(last.record["amount"]), last.currency, lookup)
+            value = convert_to(abs(last.record["amount"]), last.currency, rates.latest)
             rows.append({
                 "merchant": last.record.get("description"),
                 "category": last.category,
@@ -149,7 +149,7 @@ def recurring(
 
 
 def compare(
-    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    store: CacheStore, rates: Rates, selected: list[str], now_ts: int,
     month: str | None = None, baseline_months: int = 3,
     group_by: str = "category", top: int = 15,
 ) -> dict:
@@ -186,7 +186,7 @@ def compare(
         index = next((i for i, (lo, hi) in spans.items() if lo <= ts < hi), None)
         if index is None:
             continue
-        value = convert_to(-entry.record["amount"], entry.currency, lookup)
+        value = convert_to(-entry.record["amount"], entry.currency, rates.at(ts))
         if value is None:
             skipped += 1
             continue
@@ -278,15 +278,15 @@ def _data_quality(
 
 
 def summary(
-    store: CacheStore, lookup: dict, selected: list[str], now_ts: int,
+    store: CacheStore, rates: Rates, selected: list[str], now_ts: int,
     month: str | None = None,
 ) -> dict:
     month = month or _day(now_ts)[:7]
-    compared = compare(store, lookup, selected, now_ts, month, top=_SUMMARY_TOP)
+    compared = compare(store, rates, selected, now_ts, month, top=_SUMMARY_TOP)
     target = int(month[:4]) * 12 + int(month[5:]) - 1
     start, end = _month_start(target), _month_start(target + 1)
-    spent = spending(store, lookup, selected, start, end - 1, top=_SUMMARY_TOP)
-    regular = recurring(store, lookup, selected, now_ts)
+    spent = spending(store, rates, selected, start, end - 1, top=_SUMMARY_TOP)
+    regular = recurring(store, rates, selected, now_ts)
 
     totals = spent["totals"]
     income, expenses = totals["totalIn"], abs(totals["totalOut"])
@@ -294,6 +294,11 @@ def summary(
     if spent["transactionsSkippedNoRate"] or compared["transactionsSkippedNoRate"]:
         data["warnings"].append(
             "Частина операцій без курсу не порахована: виклич get_currency_rates."
+        )
+    if spent["transactionsAtLatestRate"]:
+        data["warnings"].append(
+            "Для частини операцій немає курсу НБУ на їхню дату, взято останній курс "
+            "monobank: виклич crawl_transactions."
         )
     has_baseline = bool(compared["baselineMonths"])
     if selected and not has_baseline:
@@ -371,7 +376,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         except ValueError as exc:
             raise ToolError(str(exc)) from None
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
+        rates = load_rates(store)
         needle = (query or "").casefold()
         people: dict[str, dict] = {}
         skipped = 0
@@ -387,7 +392,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             )
             if needle not in name.casefold():
                 continue
-            value = convert_to(record.get("amount"), entry.currency, lookup)
+            value = convert_to(
+                record.get("amount"), entry.currency, rates.at(record["time"])
+            )
             if value is None:
                 skipped += 1
                 continue
@@ -438,7 +445,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     ) -> str:
         store = CacheStore(config.cache_dir)
         return bank_json(recurring(
-            store, rate_lookup(store.load_currency_rates()),
+            store, load_rates(store),
             _select_accounts(store, accounts), int(client.now()), include_inactive,
         ))
 
@@ -471,7 +478,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     ) -> str:
         store = CacheStore(config.cache_dir)
         return bank_json(compare(
-            store, rate_lookup(store.load_currency_rates()),
+            store, load_rates(store),
             _select_accounts(store, accounts), int(client.now()),
             month, baseline_months, group_by, top,
         ))
@@ -496,6 +503,6 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     ) -> str:
         store = CacheStore(config.cache_dir)
         return bank_json(summary(
-            store, rate_lookup(store.load_currency_rates()),
+            store, load_rates(store),
             _select_accounts(store, accounts), int(client.now()), month,
         ))

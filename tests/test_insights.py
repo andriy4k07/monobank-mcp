@@ -332,7 +332,7 @@ async def test_financial_summary(store, server, monkeypatch):
     assert data["data"]["syncedTo"] == NOW - 200
     assert data["data"]["staleAccounts"] == ["card", "fop", "usd"]
     assert [g["dateFrom"] for g in data["data"]["gaps"]] == [at("2025-10-01")]
-    assert len(data["data"]["warnings"]) == 2
+    assert len(data["data"]["warnings"]) == 3  # застарів, прогалини, немає курсу НБУ
     for value in (data["income"], data["expenses"], data["net"],
                   *data["comparison"]["total"].values(),
                   *(g["sum"] for g in data["topCategories"]),
@@ -360,3 +360,28 @@ async def test_summary_warns_about_failed_crawl(store, server):
     store.mark_crawled("card", stop_reason="error:RATE_LIMITED", synced_to=NOW)
     data = (await call_tool(server, "get_financial_summary"))["data"]
     assert any("обірвалося" in w for w in data["warnings"])
+
+
+# --------------------------------------------------- курс НБУ на дату операції
+
+
+async def test_conversion_uses_rate_of_transaction_day(store, server):
+    # 00:30 за Києвом 2 грудня — у UTC ще 1 грудня.
+    ts = int(datetime(2025, 12, 2, 0, 30, tzinfo=KYIV).timestamp())
+    put(store, "usd", ts, -10)
+    store.save_nbu_rates(840, {"2025-12-01": "50", "2025-12-02": "42.5"})
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalOut"] == -425
+    assert data["transactionsAtLatestRate"] == 0
+    # Новий поточний курс не змінює минулого.
+    store.save_currency_rates([{"currencyCodeA": 840, "currencyCodeB": 980, "rateCross": 99.0}])
+    assert (await call_tool(server, "analyze_spending"))["totals"]["totalOut"] == -425
+    assert (await call_tool(server, "read_cache"))["rows"][0]["amountUah"] == -425
+
+    put(store, "usd", ts + 5 * DAY, -1)  # дня немає — останній курс і позначка
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalOut"] == -524
+    assert data["transactionsAtLatestRate"] == 1
+    data = await call_tool(server, "analyze_spending", {"currency": 840})
+    assert data["totals"]["totalOut"] == -11
+    assert data["transactionsAtLatestRate"] == 0  # долар у долар: курс не потрібен

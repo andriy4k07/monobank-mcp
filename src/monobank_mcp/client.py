@@ -35,6 +35,8 @@ from monobank_mcp.config import Config
 
 logger = logging.getLogger(__name__)
 
+NBU_URL = "https://bank.gov.ua/NBU_Exchange/exchange_site"
+
 # Ідентифікатори акаунтів monobank — URL-safe; фільтр від ін'єкцій у шлях/файл.
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{1,128}$")
 _STATEMENT_RE = re.compile(
@@ -464,6 +466,27 @@ class MonobankClient:
             raise SafeError(
                 "BANK_RESPONSE", "Неочікувана форма відповіді currency."
             )
+        return data
+
+    async def get_nbu_rates(self, alpha: str, start: str, end: str) -> list:
+        """Офіційні курси НБУ за дні [start, end] (YYYY-MM-DD), без токена.
+
+        Інший хост і без лімітів monobank, тож повз token bucket. Без повторів:
+        курси дочитає наступний crawl.
+        """
+        if self._http is None:
+            raise SafeError("FIXTURE_MISSING", "Курси НБУ у режимі фікстур недоступні.")
+        try:
+            response = await self._http.get(NBU_URL, params={
+                "start": start.replace("-", ""), "end": end.replace("-", ""),
+                "valcode": alpha.lower(), "sort": "exchangedate", "order": "asc", "json": "",
+            })
+            data = response.json() if response.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            data = None
+        if not isinstance(data, list):
+            logger.warning("NBU rates unavailable: currency=%s", alpha)
+            raise SafeError("NBU_UNAVAILABLE", "Не вдалося отримати курси НБУ.")
         return data
 
 

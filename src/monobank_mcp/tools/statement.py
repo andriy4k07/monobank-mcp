@@ -14,7 +14,7 @@ from monobank_mcp.config import Config, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import categorize
 from monobank_mcp.tools.common import (
-    bank_json, parse_bound, rate_lookup, project_transaction,
+    bank_json, parse_bound, load_rates, project_transaction,
 )
 
 
@@ -34,7 +34,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "для продовження звернися до цього моменту або використай "
             "crawl_transactions, який дочитує сторінки автоматично. "
             "Суми: amountMinor у копійках рахунку, amount у одиницях валюти, "
-            "amountUah — у гривнях за кешованим курсом (None, якщо валюта "
+            "amountUah — у гривнях за збереженим курсом НБУ на дату, інакше за останнім курсом monobank (None, якщо валюта "
             "рахунку чи курс невідомі: виклич get_client_info / "
             "get_currency_rates). "
             "Від'ємні суми — витрати, додатні — надходження (серед них "
@@ -86,7 +86,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError(str(exc)) from None
 
         store = CacheStore(config.cache_dir)
-        lookup = rate_lookup(store.load_currency_rates())
+        rates = load_rates(store)
         account_currency = (
             client.known_accounts.get(account, {}).get("currencyCode")
             or store.account_currency(account)
@@ -94,7 +94,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         rules = store.category_rules()
         rows = [
             project_transaction(
-                item, account, account_currency, lookup, categorize(item, rules)
+                item, account, account_currency, rates, categorize(item, rules)
             )
             for item in items
         ]
