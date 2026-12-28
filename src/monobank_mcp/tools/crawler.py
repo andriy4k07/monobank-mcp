@@ -182,7 +182,8 @@ async def _crawl_accounts(
         "cacheDir": config.cache_dir,
         "pageLimit": config.page_limit,
         "note": (
-            "stopReason: empty_stop — ліміт порожніх вікон, "
+            "stopReason: empty_stop — ліміт порожніх вікон (див. warning: "
+            "старіша історія не перевірена), "
             "reached_since — досягнуто 'since', "
             "incremental — дочитано нове поверх повної історії, "
             "reached_history_start — досягнуто 2017 року, "
@@ -216,7 +217,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "робить 429 липкими після довгого краулу, а повільніший темп "
             "заздалегідь дешевший за backoff. Повертає на акаунт "
             "{account, count, oldest, stopReason} (за потреби — "
-            "possiblyTruncated і rejectedRanges: діапазони, відбиті банком "
+            "warning, possiblyTruncated і rejectedRanges: діапазони, відбиті банком "
             "через 400) або {account, error, partial}. Після crawl читайте кеш "
             "через read_cache / analyze_spending — без мережі."
         ),

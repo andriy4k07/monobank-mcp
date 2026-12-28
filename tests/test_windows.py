@@ -65,6 +65,21 @@ async def test_crawl_empty_stop(tmp_path):
     assert len(bank.calls) == 3
 
 
+async def test_empty_stop_warning_leads_to_older_history(tmp_path):
+    """Пауза, довша за ліміт вікон: crawl попереджає, а порада дочитує решту."""
+    store = CacheStore(str(tmp_path))
+    bank = FakeBank([tx("new", NOW - DAY), tx("old", NOW - 400 * DAY)])
+    result = await crawl(bank, store, empty_stop=3)
+    reached = bank.calls[-1][0]
+    assert f"until={reached} " in result["warning"] and ids(store) == {"new"}
+
+    result = await crawl(
+        bank, store, full=True, until_ts=reached, since_ts=NOW - 410 * DAY
+    )
+    assert "warning" not in result and ids(store) == {"new", "old"}
+    assert store.stats()["acct"]["gaps"] == [] and store.synced_to("acct") == NOW
+
+
 async def test_crawl_full_ignores_empty_stop(tmp_path):
     since = NOW - 95 * DAY
     bank = FakeBank([tx("old", since + 5)])
