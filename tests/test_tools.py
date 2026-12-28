@@ -99,6 +99,15 @@ def test_currency_module_docstring_admits_null_buy_sell():
     assert "null" in doc and "rateCross" in doc
 
 
+async def test_cache_status_description_matches_output(tmp_path):
+    """D-7: вивід cache_status має булеве stale (tools/cache.py account_status)
+    і lastCrawlAgeSeconds — текстової позначки 'fresh' у нього немає."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    desc = tools["cache_status"].description
+    assert "fresh" not in desc
+    assert "stale" in desc and "lastCrawlAgeSeconds" in desc
+
+
 # ------------------------------------------------------------ get_client_info
 
 
