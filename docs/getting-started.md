@@ -1,6 +1,6 @@
 # Початок роботи
 
-Покрокова інструкція: від клонування до першої відповіді агента. Огляд можливостей — у [README](../README.md), усі змінні — у [configuration.md](configuration.md), параметри інструментів — у [tools-reference.md](tools-reference.md).
+Покрокова інструкція: від клонування до першої відповіді агента. Огляд можливостей — у [README](../README.uk.md), усі змінні — у [configuration.md](configuration.md), параметри інструментів — у [tools-reference.md](tools-reference.md).
 
 ## Що потрібно
 

@@ -8,7 +8,7 @@ Independent Python MCP server for read-only Monobank (Ukrainian neobank) Persona
 balances, transaction history (server-side windowed crawler into a local disk cache),
 currency rates, CSV/JSON export and MCC spend analytics. No write endpoints are ever called.
 
-Code comments and docstrings are in Russian, the README and docs are in Ukrainian — follow that convention in new code.
+Code comments and docstrings are in Russian, docs are in Ukrainian; `README.md` is in English with a Ukrainian copy in `README.uk.md` (update both together) — follow that convention in new code.
 
 ## Commands
 
@@ -28,7 +28,7 @@ Entry point `__main__.py:main` builds `server.create_server(config)` (an `MCPSer
 
 **HTTP client (`client.py`).** httpx-based with a shared token bucket (`MONOBANK_REQUEST_INTERVAL`, default 1.0 s; two consecutive 429s double the step up to a 10 s cap, and a systemic RATE_LIMITED triggers a process-wide cooldown — see docs/configuration.md; for one-off history backfill run with 3.0 s), exponential backoff with jitter honouring `Retry-After`, and `SafeError` whose messages never echo the bank response body or the token. Decision history (log forensics, branch diffs, skeptic verdicts) lives outside the repo in `handoff/findings/`. Fixture mode (`MONOBANK_FIXTURES_DIR`) serves canned JSON instead of HTTP — the same path tests and demos use.
 
-**Hard API limits (verified 2026-12, see docs/monobank-api-notes.md).** `GET /personal/client-info` (there is NO `/personal/customer-info`); `GET /personal/statement/{account}/{from}/{to}` rejects periods > 31 days with HTTP 400 and truncates the page (official spec caps it low — detect truncation by page size against `MONOBANK_PAGE_LIMIT` and re-request with `to` = oldest received `time`, never trust "few rows means full window"); there is no `/personal/transactions/cursor` (404 live, absent from the spec); `/bank/currency` is public. Amounts are kopiyky — expose both `*_minor` and converted units.
+**Hard API limits (verified 2026-12, see docs/monobank-api-notes.md).** `GET /personal/client-info` (there is NO `/personal/customer-info`); `GET /personal/statement/{account}/{from}/{to}` rejects periods > 31 days with HTTP 400 and truncates the page (official spec caps it low — detect truncation by page size against `MONOBANK_PAGE_LIMIT` and re-request with `to` = oldest received `time`, never trust "few rows means full window"); there is no `/personal/transactions/cursor` (404 live, absent from the spec); `/bank/currency` is public. Amounts are kopiyky — expose both `*Minor` and converted units.
 
 **Crawler (`crawler.py`).** Walks 31-day windows backward from now (or `until`), pages through full responses by moving `to` to the oldest received `time`, upserts by transaction `id` (settled replaces hold; holds the bank no longer returns are dropped), never goes below `HISTORY_FLOOR_TS`, skips intervals in the `coverage` table (bank-confirmed complete and older than 30 days at fetch time; the last 30 days are always re-read for holds), retries known holes (rejected or truncated windows, reported as `gaps` in `cache_status`) on every call, ignores coverage with `full=true`, stops per account after `MONOBANK_EMPTY_STOP` consecutive silent windows, and checkpoints to disk after every window so a killed run keeps earlier results.
 
@@ -40,4 +40,4 @@ Entry point `__main__.py:main` builds `server.create_server(config)` (an `MCPSer
 
 - Read-only by design: never add tools or code paths that call Monobank write endpoints (`/personal/webhook` and friends).
 - The token and real customer data never enter the repo: fixtures are synthetic, logs never contain the token, PII masking (`MONOBANK_MASK_PII`) defaults to on and is controlled only by env, never by a tool parameter.
-- Commit messages in English (Conventional Commits, `feat:`/`fix:`/`docs:`/`chore:` with scope); docs and README in Ukrainian.
+- Commit messages in English (Conventional Commits, `feat:`/`fix:`/`docs:`/`chore:` with scope); docs in Ukrainian, README in English plus `README.uk.md`.
