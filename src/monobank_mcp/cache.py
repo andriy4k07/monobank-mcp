@@ -1,7 +1,8 @@
 """Локальне сховище виписок: одна база SQLite у MONOBANK_CACHE_DIR.
 
-Кожна операція — окрема транзакція BEGIN IMMEDIATE, тому кілька процесів
-сервера можуть працювати з одним кешем. Права лише для власника дає umask
+Кожна операція — окрема транзакція (запис — BEGIN IMMEDIATE, читання — BEGIN),
+база у режимі WAL, тому кілька процесів можуть працювати з одним кешем і читання
+не чекає на запис. Права лише для власника дає umask
 0o077 з __main__. Старий кеш (JSON-файл на акаунт + meta.json) імпортується
 під час створення бази; самі JSON-файли не змінюються й не видаляються.
 """
@@ -42,8 +43,15 @@ _SCHEMA = (
     )""",
     "CREATE TABLE category_rules (pattern TEXT PRIMARY KEY, category TEXT NOT NULL)",
     "CREATE TABLE currency_rates (fetched_at TEXT NOT NULL, rates TEXT NOT NULL)",
-    "PRAGMA user_version = 1",
 )
+# v2. Злиті інтервали, які банк підтвердив повністю і де холди вже не зміняться.
+_COVERAGE = """CREATE TABLE coverage (
+    account TEXT NOT NULL,
+    date_from INTEGER NOT NULL,
+    date_to INTEGER NOT NULL,
+    PRIMARY KEY (account, date_from)
+)"""
+_SCHEMA_VERSION = 2
 _MAX_TS = 2**62
 
 
@@ -78,6 +86,39 @@ def _upsert(db: sqlite3.Connection, account: str, items: list) -> None:
     )
 
 
+def _enable_wal(db: sqlite3.Connection) -> None:
+    # Зміна режиму не чекає busy timeout, тож при одночасному відкритті повторюємо.
+    # Не вдалося (файлова система без WAL) — працюємо далі у звичайному режимі.
+    for _ in range(50):
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError:
+            time.sleep(0.1)
+    logger.warning("cache: WAL mode is unavailable")
+
+
+def _add_coverage(db: sqlite3.Connection, account: str, start: int, end: int) -> None:
+    """Додає інтервал, зливаючи його з тими, що перетинаються чи дотикаються."""
+    where = "WHERE account = ? AND date_from <= ? AND date_to >= ?"
+    low, high = db.execute(
+        f"SELECT MIN(date_from), MAX(date_to) FROM coverage {where}", (account, end, start)
+    ).fetchone()
+    db.execute(f"DELETE FROM coverage {where}", (account, end, start))
+    db.execute(
+        "INSERT INTO coverage VALUES (?, ?, ?)",
+        (account, start if low is None else min(low, start),
+         end if high is None else max(high, end)),
+    )
+
+
+def _coverage(db: sqlite3.Connection, account: str) -> list[tuple[int, int]]:
+    return db.execute(
+        "SELECT date_from, date_to FROM coverage WHERE account = ? ORDER BY date_from",
+        (account,),
+    ).fetchall()
+
+
 class CacheStore:
     """Транзакції, стан рахунків, курси й правила категорій."""
 
@@ -86,23 +127,43 @@ class CacheStore:
         self.db_path = os.path.join(cache_dir, DB_NAME)
 
     @contextmanager
-    def _db(self) -> Iterator[sqlite3.Connection]:
+    def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         os.makedirs(self.cache_dir, exist_ok=True)
         db = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
         try:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                    for statement in _SCHEMA:
-                        db.execute(statement)
-                    self._import_legacy(db)
+            if db.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+                _enable_wal(db)
+                with self._transaction(db, "BEGIN IMMEDIATE"):
+                    self._migrate(db)
+            with self._transaction(db, "BEGIN IMMEDIATE" if write else "BEGIN"):
                 yield db
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-            db.execute("COMMIT")
         finally:
             db.close()
+
+    @staticmethod
+    @contextmanager
+    def _transaction(db: sqlite3.Connection, begin: str) -> Iterator[None]:
+        db.execute(begin)
+        try:
+            yield
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        db.execute("COMMIT")
+
+    def _migrate(self, db: sqlite3.Connection) -> None:
+        # Версію перечитуємо під блокуванням: інший процес міг уже мігрувати.
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= _SCHEMA_VERSION:
+            return
+        if version == 0:
+            for statement in _SCHEMA:
+                db.execute(statement)
+            self._import_legacy(db)
+        db.execute(_COVERAGE)
+        # v1 рухав synced_to через діри — історію треба один раз перечитати.
+        db.execute("UPDATE accounts SET synced_to = NULL")
+        db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     def _import_legacy(self, db: sqlite3.Connection) -> None:
         """Переносить JSON-кеш. synced_to лишається NULL: старий crawler міг
@@ -148,30 +209,39 @@ class CacheStore:
         account: str,
         items: list[dict],
         *,
-        window: tuple[int, int] | None = None,
+        confirmed: list[tuple[int, int]] = (),
+        settled_before: int = 0,
     ) -> int:
         """Upsert за id (свіжа відповідь банку важливіша); повертає число нових.
 
-        window — період, за який items є повною відповіддю банку: кешовані
-        холди всередині нього, яких у відповіді вже немає (скасовані або
+        confirmed — періоди, за які items є повною відповіддю банку: кешовані
+        холди всередині них, яких у відповіді вже немає (скасовані або
         проведені під іншим id), прибираються, щоб не рахувати їх двічі.
+        Частина періодів до settled_before запам'ятовується в coverage.
         """
         count = "SELECT COUNT(*) FROM transactions WHERE account = ?"
         fetched = {str(i["id"]) for i in items if isinstance(i, dict) and i.get("id")}
-        with self._db() as db:
-            if window is not None:
+        with self._db(write=True) as db:
+            for start, end in confirmed:
                 holds = db.execute(
                     "SELECT id FROM transactions "
                     "WHERE account = ? AND hold AND time > ? AND time < ?",
-                    (account, *window),
+                    (account, start, end),
                 ).fetchall()
                 db.executemany(
                     "DELETE FROM transactions WHERE account = ? AND id = ?",
                     [(account, i) for (i,) in holds if i not in fetched],
                 )
+                if start < min(end, settled_before):
+                    _add_coverage(db, account, start, min(end, settled_before))
             before = db.execute(count, (account,)).fetchone()[0]
             _upsert(db, account, items)
             return db.execute(count, (account,)).fetchone()[0] - before
+
+    def coverage(self, account: str) -> list[tuple[int, int]]:
+        """Підтверджені банком інтервали, за зростанням."""
+        with self._db() as db:
+            return _coverage(db, account)
 
     # --------------------------------------------------------- акаунти
 
@@ -179,7 +249,7 @@ class CacheStore:
         self, account: str, *, currency: int | None = None, iban: str | None = None
     ) -> None:
         """Запам'ятовує валюту й IBAN рахунку; None не затирає відоме."""
-        with self._db() as db:
+        with self._db(write=True) as db:
             db.execute(
                 "INSERT INTO accounts (account, currency, iban) VALUES (?, ?, ?) "
                 "ON CONFLICT (account) DO UPDATE SET "
@@ -211,7 +281,7 @@ class CacheStore:
 
     def mark_crawled(self, account: str, *, stop_reason: str, synced_to: int | None) -> None:
         """Фіксує успішний crawl; synced_to=None лишає попереднє значення."""
-        with self._db() as db:
+        with self._db(write=True) as db:
             db.execute(
                 "INSERT INTO accounts (account, last_crawl, stop_reason, synced_to) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET "
@@ -243,10 +313,15 @@ class CacheStore:
                     "SELECT currency, last_crawl, stop_reason, synced_to "
                     "FROM accounts WHERE account = ?", (account,)
                 ).fetchone() or (None,) * 4
+                spans = _coverage(db, account)
                 result[account] = {
                     "count": count, "oldest": oldest, "newest": newest,
                     "currencyCode": currency, "lastCrawl": last_crawl,
                     "stopReason": stop_reason, "syncedTo": synced_to,
+                    "gaps": [
+                        {"dateFrom": end, "dateTo": start}
+                        for (_, end), (start, _) in zip(spans, spans[1:])
+                    ],
                 }
         return result
 
@@ -261,7 +336,7 @@ class CacheStore:
 
     def set_category_rule(self, pattern: str, category: str | None) -> None:
         """Додає чи замінює правило; category=None — видаляє."""
-        with self._db() as db:
+        with self._db(write=True) as db:
             if category is None:
                 db.execute("DELETE FROM category_rules WHERE pattern = ?", (pattern,))
             else:
@@ -273,7 +348,7 @@ class CacheStore:
     # --------------------------------------------------------- курси
 
     def save_currency_rates(self, rates: list[dict]) -> None:
-        with self._db() as db:
+        with self._db(write=True) as db:
             db.execute("DELETE FROM currency_rates")
             db.execute(
                 "INSERT INTO currency_rates VALUES (?, ?)", (_utc_iso(), json.dumps(rates))
