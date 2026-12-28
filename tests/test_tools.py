@@ -69,9 +69,10 @@ async def test_all_tools_registered(tmp_path):
     for tool in tools:
         assert tool.title, tool.name
         assert tool.description, tool.name
-        # Винятки: створює файл і змінює локальні правила категорій.
+        # Винятки: створює файл, змінює локальні правила категорій і crawl,
+        # який пише історію на диск у кеш (D-8).
         assert tool.annotations.read_only_hint is (
-            tool.name not in ("export_cache", "set_category_rule")
+            tool.name not in ("export_cache", "set_category_rule", "crawl_transactions")
         )
 
 

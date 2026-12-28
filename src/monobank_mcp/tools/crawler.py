@@ -221,9 +221,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "через read_cache / analyze_spending — без мережі."
         ),
         annotations=ToolAnnotations(
-            read_only_hint=True,
+            read_only_hint=False,  # пише історію на диск у кеш (зразок export_cache)
             destructive_hint=False,
-            idempotent_hint=True,
+            idempotent_hint=True,  # upsert за id: повторний виклик безпечний
             open_world_hint=True,
         ),
     )
