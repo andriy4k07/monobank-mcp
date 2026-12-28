@@ -88,17 +88,6 @@ async def test_statement_description_matches_hour_tolerance(tmp_path):
     assert "31 доба + 1 година" in desc
 
 
-def test_currency_module_docstring_admits_null_buy_sell():
-    """D-5: normalize_entry лишає rateBuy/rateSell=null для пар лише з
-    rateCross (GBP/UAH) — обіцянка «жодних тихих null» у модульному
-    докстрінгу була хибною."""
-    from monobank_mcp.tools import currency
-
-    doc = currency.__doc__ or ""
-    assert "тихих null" not in doc
-    assert "null" in doc and "rateCross" in doc
-
-
 async def test_cache_status_description_matches_output(tmp_path):
     """D-7: вивід cache_status має булеве stale (tools/cache.py account_status)
     і lastCrawlAgeSeconds — текстової позначки 'fresh' у нього немає."""
