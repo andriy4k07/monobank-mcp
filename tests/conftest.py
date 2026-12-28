@@ -33,16 +33,6 @@ def _clean_monobank_env(monkeypatch):
             monkeypatch.delenv(name, raising=False)
 
 
-@pytest.fixture(autouse=True)
-def _clean_rate_limit_cooldown():
-    """Глобальний cooldown після 429 — стан процесу: тести ізолюємо."""
-    from monobank_mcp.client import reset_rate_limit_cooldown
-
-    reset_rate_limit_cooldown()
-    yield
-    reset_rate_limit_cooldown()
-
-
 def make_config(tmp_path, *, page_limit=500, fixtures=True, **overrides) -> Config:
     """Config с тестовыми путями. Аргументы позиционные (см. docstring)."""
     cfg = Config(

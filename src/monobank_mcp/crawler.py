@@ -34,6 +34,7 @@ import logging
 
 from monobank_mcp.client import SafeError, mask_account
 from monobank_mcp.config import HISTORY_FLOOR_TS, STATEMENT_MAX_PERIOD_SECONDS
+from monobank_mcp.tools.common import kyiv_day
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,13 @@ async def crawl_account(
         "oldest": oldest,
         "stopReason": stop_reason,
     }
+    if stop_reason == "empty_stop":
+        result["warning"] = (
+            f"Старіше за {kyiv_day(reached)} не перевірено: зупинка на порожніх "
+            "вікнах. Якщо в застосунку monobank є давніші операції, виклич "
+            f"crawl_transactions з accounts='{account}', full=true, until={reached} і "
+            "since=<дата першої операції>."
+        )
     if truncated:
         result["possiblyTruncated"] = True
     if rejected_ranges:
