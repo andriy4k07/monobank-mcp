@@ -33,7 +33,7 @@
 A read-only MCP server for the [monobank](https://www.monobank.ua/) Personal API. It downloads your transaction history into a local SQLite cache and lets an AI agent answer questions about balances, spending and subscriptions.
 
 - **Read-only.** The server only sends GET requests: no payments, no webhooks.
-- **Local.** It runs on your machine and talks only to `api.monobank.ua`. Tool results go to your MCP client, so with a cloud model they reach that cloud.
+- **Local.** It runs on your machine and talks only to `api.monobank.ua` and, for official exchange rates, `bank.gov.ua` (it sends only a currency code and a date range there). Tool results go to your MCP client, so with a cloud model they reach that cloud.
 - **Any MCP client.** Hermes, Claude Code, Claude Desktop, Cursor and others that support stdio servers.
 
 This is an independent project, not an official monobank product.
@@ -113,7 +113,7 @@ MONOBANK_API_KEY_FILE=~/.config/monobank/token MONOBANK_REQUEST_INTERVAL=3.0 \
 |------|--------------|
 | `get_client_info` | Accounts, jars and balances |
 | `get_statement` | One account's statement for up to 31 days |
-| `get_currency_rates` | Current monobank rates, saved for conversion |
+| `get_currency_rates` | Current monobank rates, saved as a fallback for conversion |
 | `crawl_transactions` | Loads or updates the history in the cache |
 | `cache_status` | What is loaded: dates, record counts, gaps, freshness |
 | `read_cache` | Transactions filtered by account, period, direction, MCC or text |
@@ -131,7 +131,7 @@ Parameters: [docs/tools-reference.md](docs/tools-reference.md).
 
 ### Limits to know about
 
-- Foreign currency is converted at the latest cached rate, not the rate on the transaction date, so hryvnia totals for past months can change.
+- Foreign currency is converted at the National Bank of Ukraine rate for the transaction date, so past totals stay stable. They can differ slightly from the monobank app, which uses its own rate. If a daily rate is missing, the latest monobank rate is used and the response says so.
 - Transfers between your own accounts are excluded from spending when both sides are in the cache or the counterparty IBAN is yours. Uncertain matches are marked `possible` and still counted.
 - The first crawl stops after 12 empty windows in a row, about a year. If an account was idle for longer, call `crawl_transactions` once with `since` and `full=true`.
 - `income` includes refunds.
