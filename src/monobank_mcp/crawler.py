@@ -185,7 +185,7 @@ async def crawl_account(
             items, window_truncated, rejected = await _fetch_window_resilient(
                 client, account, frm, to, page_limit, split_min
             )
-            truncated = truncated or window_truncated or bool(rejected)
+            truncated = truncated or window_truncated
             # Stale-hold purge і coverage лише для прочитаного повністю.
             total_added += store.add_records(  # checkpoint після вікна
                 account, items,
