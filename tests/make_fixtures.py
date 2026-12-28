@@ -60,18 +60,11 @@ big = [
     for idx in range(1, 11)
 ]
 
-cursor = [
-    {"account": "acct-uah-01", "balance": 123456, "oldest": uah[-1]},
-    {"account": "acct-usd-02", "balance": 10000, "oldest": usd[-1]},
-    {"account": "acct-big-01", "balance": 5000, "oldest": big[-1]},
-]
-
 files = {
     "statement-acct-uah-01-fixture.json": uah,
     "statement-acct-usd-02-fixture.json": usd,
     "statement-acct-big-01-fixture.json": big,
     "statement-jar-01-fixture.json": [],
-    "transactions-cursor.json": cursor,
 }
 for name, payload in files.items():
     with open(os.path.join(FIX, name), "w", encoding="utf-8") as f:

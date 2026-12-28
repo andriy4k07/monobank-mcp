@@ -25,6 +25,7 @@ CSV_COLUMNS = [
     "hold", "currencyCode", "operationCurrencyCode", "amountMinor", "amount",
     "amountUah", "amountUnit",
 ]
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EXT_BY_FORMAT = {"csv": ".csv", "json": ".json"}
 
 # Додатково до «одне ім'я файла без сегментів» блокуємо символи, які можуть
@@ -44,13 +45,13 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "лише ім'я файла без каталогів (..,.absolute paths та вихід за "
             "межі каталогу відхиляються); розширення має відповідати format. "
             "Без path — ім'я генерується автоматично (transactions-<timestamp>."
-            "csv|json). Експорт не робить запитів до банку: тільки локальний "
+            "csv|json). Наявний файл не перезаписується. Експорт не робить запитів до банку: тільки локальний "
             "кеш після crawl_transactions."
         ),
         annotations=ToolAnnotations(
-            read_only_hint=True,
+            read_only_hint=False,  # створює файл на диску
             destructive_hint=False,
-            idempotent_hint=True,
+            idempotent_hint=False,
             open_world_hint=False,
         ),
     )
@@ -101,7 +102,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         lookup = rate_lookup(store.load_currency_rates())
         rows: list[dict] = []
         for account in _select_accounts(store, accounts):
-            currency = store.account_currency(account) or 980
+            currency = store.account_currency(account)
             for record in store.load_account(account):
                 if isinstance(record, dict):
                     rows.append(project_transaction(record, account, currency, lookup))
@@ -113,16 +114,22 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             writer = csv.DictWriter(buffer, fieldnames=CSV_COLUMNS, extrasaction="ignore")
             writer.writeheader()
             for row in rows:
+                # Опис задає третя сторона: не даємо Excel виконати його як формулу.
+                if str(row["description"] or "").startswith(_FORMULA_PREFIXES):
+                    row["description"] = "'" + row["description"]
                 writer.writerow(row)
             payload = buffer.getvalue()
         else:
             payload = to_json(rows)
-        tmp = f"{target}.{os.getpid()}.tmp"
         # CSV — з BOM (Excel), JSON — чистий UTF-8.
         encoding = "utf-8-sig" if format == "csv" else "utf-8"
-        with open(tmp, "w", encoding=encoding, newline="") as f:
-            f.write(payload)
-        os.replace(tmp, target)
+        try:
+            with open(target, "x", encoding=encoding, newline="") as f:
+                f.write(payload)
+        except FileExistsError:
+            raise ToolError(
+                f"файл {name} уже існує — обери інше ім'я (перезапису немає)"
+            ) from None
 
         return to_json({
             "path": target,

@@ -16,9 +16,6 @@ from monobank_mcp.tools.common import (
     parse_bound, rate_lookup, to_json, project_transaction,
 )
 
-# Допуск на 'to' у майбутньому: клієнт і сервер годинники не синхронізовані.
-FUTURE_GRACE_SECONDS = 60
-
 
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     @mcp.tool(
@@ -28,15 +25,17 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "Отримати транзакції одного рахунку за одне вікно не довше 31 доби "
             "(ліміт API monobank — довший період він відхиляє 400). Дати "
             "приймаються у форматі YYYY-MM-DD, повному ISO 8601 або unix-секундах; "
-            "дата 'YYYY-MM-DD' для to_date означає включно кінець доби UTC. "
-            "Дати в майбутньому відхиляються. Записи найновіші перші; "
+            "дата 'YYYY-MM-DD' — доба за Києвом, для to_date включно до її кінця. "
+            "to_date у майбутньому обрізається до зараз. Записи найновіші перші; "
             "якщо вікно влучило в ліміт записів (500 за замовчуванням, "
             "MONOBANK_PAGE_LIMIT), у відповіді "
             "possiblyTruncated=true і olderRangeEnd — час найстарішого запису: "
             "для продовження звернися до цього моменту або використай "
-            "crawl_transactions, який нарізає 7-денні підвікна автоматично. "
+            "crawl_transactions, який дочитує сторінки автоматично. "
             "Суми: amountMinor у копійках рахунку, amount у одиницях валюти, "
-            "amountUah — у гривнях за кешованим курсом (офлайн-політ). "
+            "amountUah — у гривнях за кешованим курсом (None, якщо валюта "
+            "рахунку чи курс невідомі: виклич get_client_info / "
+            "get_currency_rates). "
             "Від'ємні суми — витрати, додатні — надходження (серед них "
             "перекази та повернення)."
         ),
@@ -55,8 +54,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди"
         ))],
         to_date: Annotated[str, Field(description=(
-            "Кінець періоду: YYYY-MM-DD (включно з добу), ISO 8601 або "
-            "unix-секунди; не пізніше поточного моменту"
+            "Кінець періоду: YYYY-MM-DD (доба включно), ISO 8601 або "
+            "unix-секунди"
         ))],
     ) -> str:
         now_ts = int(client.now())
@@ -69,11 +68,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError(
                 f"to_date ({to_ts}) має бути пізніше за from_date ({from_ts})"
             )
-        if to_ts > now_ts + FUTURE_GRACE_SECONDS:
+        if from_ts >= now_ts:
             raise ToolError(
-                "to_date у майбутньому: monobank не віддає майбутні транзакції, "
-                "обмежте період поточним моментом"
+                "from_date у майбутньому: monobank не віддає майбутні транзакції"
             )
+        to_ts = min(to_ts, now_ts)  # напр. to_date=сьогодні — це кінець доби
         if to_ts - from_ts > STATEMENT_MAX_PERIOD_SECONDS:
             raise ToolError(
                 "Період довший за 31 доба — monobank відповість 400. "
@@ -85,8 +84,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         except SafeError as exc:
             raise ToolError(str(exc)) from None
 
-        lookup = rate_lookup(CacheStore(config.cache_dir).load_currency_rates())
-        account_currency = 980  # без client-info не знаємо — оцінка в гривні
+        store = CacheStore(config.cache_dir)
+        lookup = rate_lookup(store.load_currency_rates())
+        account_currency = (
+            client.account_currencies.get(account) or store.account_currency(account)
+        )
         rows = [project_transaction(item, account, account_currency, lookup) for item in items]
         truncated = len(items) >= config.page_limit
         oldest = min(

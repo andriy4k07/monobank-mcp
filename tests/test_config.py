@@ -62,6 +62,8 @@ def test_env_secret_unreadable_file_names_var_not_content(monkeypatch, tmp_path)
     with pytest.raises(ConfigError) as excinfo:
         _env_secret("TEST_SECRET")
     assert "TEST_SECRET_FILE" in str(excinfo.value)
+    # Замість шляху могли вставити сам токен — значення не відлунюємо.
+    assert "немає" not in str(excinfo.value)
 
 
 # -------------------------------------------------------------- bool/int/float
@@ -127,8 +129,11 @@ def test_load_config_page_limit_default_and_override(monkeypatch):
     monkeypatch.setenv("MONOBANK_API_KEY", "t")
     monkeypatch.delenv("MONOBANK_PAGE_LIMIT", raising=False)
     assert load_config().page_limit == 500
+    monkeypatch.setenv("MONOBANK_PAGE_LIMIT", "100")
+    assert load_config().page_limit == 100
+    # Понад 500 не можна: обрізана банком сторінка виглядала б повною.
     monkeypatch.setenv("MONOBANK_PAGE_LIMIT", "1000")
-    assert load_config().page_limit == 1000
+    assert load_config().page_limit == 500
     # 0/некоректне ігнорується — лишається безпечний default.
     monkeypatch.setenv("MONOBANK_PAGE_LIMIT", "0")
     assert load_config().page_limit == 500
@@ -179,3 +184,22 @@ def test_load_config_overrides(monkeypatch, tmp_path):
     assert cfg.empty_stop == 3
     assert cfg.mask_pii is False
     assert cfg.timeout == 5
+
+
+def test_load_config_rejects_plain_http(monkeypatch):
+    monkeypatch.setenv("MONOBANK_API_KEY", "t")
+    monkeypatch.setenv("MONOBANK_BASE_URL", "http://api.example.test")
+    with pytest.raises(ConfigError, match="https"):
+        load_config()
+    monkeypatch.setenv("MONOBANK_BASE_URL", "http://localhost:8080")
+    assert load_config().base_url == "http://localhost:8080"
+
+
+def test_fixture_mode_uses_separate_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("MONOBANK_FIXTURES_DIR", str(tmp_path))
+    assert load_config().cache_dir.endswith("monobank-mcp-fixtures")
+
+
+def test_config_repr_hides_token(monkeypatch):
+    monkeypatch.setenv("MONOBANK_API_KEY", "token-123")
+    assert "token-123" not in repr(load_config())

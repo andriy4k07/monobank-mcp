@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -16,11 +16,9 @@ from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import (
-    parse_bound, rate_lookup, convert_to, split_csv, to_json,
+    KYIV, parse_bound, rate_lookup, convert_to, to_json,
 )
 from monobank_mcp.mcc import mcc_label
-
-GROUP_BY_VALUES = ("category", "mcc", "merchant", "day", "month")
 
 
 def _group_key(record: dict, group_by: str) -> str:
@@ -34,7 +32,7 @@ def _group_key(record: dict, group_by: str) -> str:
     ts = record.get("time")
     if not isinstance(ts, int):
         return "—"
-    iso = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+    iso = datetime.fromtimestamp(ts, KYIV).strftime("%Y-%m-%d")
     return iso if group_by == "day" else iso[:7]
 
 
@@ -48,7 +46,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "totalIn та витрати totalOut за період since/until і топ-N груп "
             "витрат за group_by: 'category' (категорія за MCC з україномовною "
             "міткою), 'mcc' (сирий MCC-код), 'merchant' (опис транзакції), "
-            "'day' (YYYY-MM-DD) або 'month' (YYYY-MM). Суми — у одиницях "
+            "'day' (YYYY-MM-DD) або 'month' (YYYY-MM), обидва за Києвом. Суми — у одиницях "
             "валюти currency (980 гривня за замовчуванням; 840/978 — за "
             "останнім кешованим курсом get_currency_rates, без знімка "
             "іноземні суми не конвертуються і не враховуються). Від'ємні "
@@ -69,7 +67,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         until: Annotated[str | None, Field(description=(
             "Кінець періоду (включно)"
         ))] = None,
-        group_by: Annotated[str, Field(description=(
+        group_by: Annotated[Literal[
+            "category", "mcc", "merchant", "day", "month"
+        ], Field(description=(
             "Групування: 'category' (по замовчуванню), 'mcc', 'merchant', "
             "'day' або 'month'"
         ))] = "category",
@@ -84,10 +84,6 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "'all' (по замовчуванню) або id рахунків через кому"
         ))] = "all",
     ) -> str:
-        if group_by not in GROUP_BY_VALUES:
-            raise ToolError(
-                "group_by має бути одним з: " + ", ".join(GROUP_BY_VALUES)
-            )
         if currency not in (980, 840, 978):
             raise ToolError("currency має бути 980, 840 або 978")
         now_ts = int(client.now())
@@ -111,7 +107,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         considered = 0
 
         for account in _select_accounts(store, accounts):
-            account_currency = store.account_currency(account) or 980
+            account_currency = store.account_currency(account)
             for record in store.load_account(account):
                 if not isinstance(record, dict):
                     continue
@@ -161,6 +157,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             ],
             "note": (
                 "totalOut — від'ємна сума витрат; sum у групах теж від'ємні. "
-                "Скриті без курсу транзакції: виклич get_currency_rates."
+                "Перекази між власними рахунками й банками та повернення теж "
+                "входять у totalIn/totalOut. transactionsSkippedNoRate > 0: "
+                "виклич get_currency_rates, а якщо не допомогло — "
+                "crawl_transactions (невідома валюта рахунку)."
             ),
         })

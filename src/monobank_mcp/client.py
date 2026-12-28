@@ -39,9 +39,7 @@ _STATEMENT_RE = re.compile(
 )
 
 # Дозволені шляхи: фіксований origin, фіксований GET, явний allowlist.
-_ALLOWED_EXACT = frozenset(
-    {"/personal/client-info", "/bank/currency", "/personal/transactions/cursor"}
-)
+_ALLOWED_EXACT = frozenset({"/personal/client-info", "/bank/currency"})
 
 # Публічні GET за офіційною специфікацією: X-Token на них НЕ надсилається
 # (і токен не обов'язковий) — банківські курси доступні без авторизації.
@@ -87,6 +85,10 @@ class MonobankClient:
     MAX_ATTEMPTS = 6
     BACKOFF_BASE = 0.5  # секунди: 0.5, 1, 2, 4 ...
     BACKOFF_CAP = 30.0  # стеля одиночної паузи, сек
+    # 429 без Retry-After: 5, 10, 20, 40, 60. Разом навіть із мінімальним
+    # джиттером > 60 с — документованого інтервалу персональних методів.
+    RATE_LIMIT_BASE = 5.0
+    RATE_LIMIT_CAP = 60.0
 
     def __init__(
         self,
@@ -102,6 +104,8 @@ class MonobankClient:
         self._now = now if now is not None else time.time
         self._rng = rng if rng is not None else random.Random()
         self._bucket = _TokenBucket(config.request_interval, self._now, self._sleep)
+        # id рахунку/банки -> валюта з останнього client-info цього процесу.
+        self.account_currencies: dict[str, int] = {}
         self._http: httpx.AsyncClient | None = None
         if not config.fixtures_dir:
             self._http = httpx.AsyncClient(
@@ -132,8 +136,8 @@ class MonobankClient:
             return
         raise SafeError(
             "READ_ONLY",
-            "Дозволені лише GET-запити до client-info, statement, "
-            "transactions/cursor та bank/currency.",
+            "Дозволені лише GET-запити до client-info, statement "
+            "та bank/currency.",
         )
 
     async def request(self, path: str):
@@ -206,7 +210,9 @@ class MonobankClient:
                         "monobank повернув HTTP %d після %d спроб. Спробуйте "
                         "пізніше." % (status, self.MAX_ATTEMPTS),
                     )
-                await self._backoff(attempt, _retry_after(response))
+                await self._backoff(
+                    attempt, _retry_after(response), rate_limited=status == 429
+                )
                 continue
             raise SafeError(
                 "BANK_ERROR",
@@ -217,10 +223,15 @@ class MonobankClient:
             "BANK_ERROR", "Не вдалося отримати відповідь від monobank."
         )
 
-    async def _backoff(self, attempt: int, retry_after: float | None) -> None:
-        """Експоненційна пауза з джиттером; Retry-After — як мінімум."""
-        delay = min(self.BACKOFF_CAP, self.BACKOFF_BASE * (2 ** attempt))
-        delay *= self._rng.uniform(0.5, 1.5)
+    async def _backoff(
+        self, attempt: int, retry_after: float | None, *, rate_limited: bool = False
+    ) -> None:
+        """Експоненційна пауза з джиттером; Retry-After — мінімум (до 90 с)."""
+        if rate_limited and retry_after is None:
+            base, cap = self.RATE_LIMIT_BASE, self.RATE_LIMIT_CAP
+        else:
+            base, cap = self.BACKOFF_BASE, self.BACKOFF_CAP
+        delay = min(cap, base * (2 ** attempt)) * self._rng.uniform(0.5, 1.5)
         if retry_after is not None:
             delay = min(max(delay, retry_after), 90.0)
         await self._sleep(delay)
@@ -228,15 +239,18 @@ class MonobankClient:
     # -------------------------------------------------------------- fixtures
 
     def _fixture(self, path: str):
-        """Читає <fixtures_dir>/<name>.json для дозволених шляхів."""
+        """Читає <fixtures_dir>/<name>.json для дозволених шляхів.
+
+        Виписка фільтрується за періодом запиту, як це робить банк.
+        """
         name = _fixture_name(path)
         directory = self.config.fixtures_dir
         candidate = os.path.join(directory, name)
+        match = _STATEMENT_RE.match(path)
         if not os.path.isfile(candidate):
             # Для statement допускається préфіксний fallback:
             # statement-<account>-<from>-<to>.json -> єдиний
             # statement-<account>-*.json (детерміновано, з сортуванням).
-            match = _STATEMENT_RE.match(path)
             if match:
                 account = match.group(1)
                 pattern = os.path.join(
@@ -255,12 +269,16 @@ class MonobankClient:
             )
         try:
             with open(candidate, encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except (OSError, ValueError, UnicodeDecodeError):
             raise SafeError(
                 "FIXTURE_INVALID",
                 "Фікстура %s нечитається або містить некоректний JSON." % name,
             ) from None
+        if match and isinstance(data, list):
+            from_ts, to_ts = int(match.group(2)), int(match.group(3))
+            data = [i for i in data if from_ts <= i["time"] <= to_ts]
+        return data
 
     # ------------------------------------------------------------- endpoints
 
@@ -271,6 +289,9 @@ class MonobankClient:
             raise SafeError(
                 "BANK_RESPONSE", "Неочікувана форма відповіді client-info."
             )
+        for entry in [*(data.get("accounts") or []), *(data.get("jars") or [])]:
+            if isinstance(entry, dict) and isinstance(entry.get("currencyCode"), int):
+                self.account_currencies[entry.get("id")] = entry["currencyCode"]
         return data
 
     async def get_statement(self, account: str, from_ts: int, to_ts: int) -> list:
@@ -290,15 +311,6 @@ class MonobankClient:
         if not isinstance(data, list):
             raise SafeError(
                 "BANK_RESPONSE", "Неочікувана форма відповіді statement."
-            )
-        return data
-
-    async def get_transactions_cursor(self) -> list:
-        """GET /personal/transactions/cursor — найстаріші транзакції по акаунтах."""
-        data = await self.request("/personal/transactions/cursor")
-        if not isinstance(data, list):
-            raise SafeError(
-                "BANK_RESPONSE", "Неочікувана форма відповіді cursor."
             )
         return data
 
@@ -328,8 +340,6 @@ def _fixture_name(path: str) -> str:
         return "client-info.json"
     if path == "/bank/currency":
         return "currency.json"
-    if path == "/personal/transactions/cursor":
-        return "transactions-cursor.json"
     match = _STATEMENT_RE.match(path)
     if match:
         account, from_ts, to_ts = match.groups()

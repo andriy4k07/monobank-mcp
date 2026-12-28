@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from monobank_mcp.mcc import mcc_label
 
 # Символи основних валют monobank.
 CURRENCY_SYMBOLS = {980: "₴", 840: "$", 978: "€"}
 UAH = 980
+
+# Дати користувача й групування за днями/місяцями — за київським часом.
+KYIV = ZoneInfo("Europe/Kyiv")
 
 
 def to_json(obj) -> str:
@@ -18,10 +22,10 @@ def to_json(obj) -> str:
 
 
 def split_csv(value: str | None) -> list[str]:
-    """'a, b ,, c' -> ['a','b','c']; None/порожнє -> []."""
+    """'a, b ,, a' -> ['a','b'] (без повторів); None/порожнє -> []."""
     if not value:
         return []
-    return [part.strip() for part in value.split(",") if part.strip()]
+    return list(dict.fromkeys(part.strip() for part in value.split(",") if part.strip()))
 
 
 def parse_mcc_filter(value) -> set[int] | None:
@@ -42,8 +46,8 @@ def parse_mcc_filter(value) -> set[int] | None:
 def parse_bound(value, boundary: str, now_ts: int) -> int:
     """М'яке розбираження межі періоду: unix-секунди або ISO-дата/час.
 
-    ISO 'YYYY-MM-DD': for — початок доби UTC, to — кінець доби UTC
-    (дата 'по 31.10' означає включно 31.10). Naive datetime — UTC.
+    ISO 'YYYY-MM-DD' — доба за Києвом: для until/to_date її кінець (дата
+    'по 31.10' означає включно 31.10), інакше початок. Naive datetime — Київ.
     """
     if value is None:
         raise ValueError(f"{boundary}: значення обов'язкове")
@@ -57,8 +61,8 @@ def parse_bound(value, boundary: str, now_ts: int) -> int:
     normalized = text.replace("Z", "+00:00")
     try:
         if len(text) == 10 and text[4] == "-" and text[7] == "-":
-            day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            if boundary == "to":
+            day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=KYIV)
+            if boundary in ("until", "to_date"):
                 day = day.replace(hour=23, minute=59, second=59)
             return int(day.timestamp())
         parsed = datetime.fromisoformat(normalized)
@@ -68,7 +72,7 @@ def parse_bound(value, boundary: str, now_ts: int) -> int:
             "ISO 8601 або unix-секунди)"
         ) from None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=KYIV)
     return int(parsed.timestamp())
 
 
@@ -120,8 +124,8 @@ def rate_lookup(rates: list[dict]) -> dict[int, float]:
     return lookup
 
 
-def convert_to(amount, code: int, lookup: dict[int, float], target: int = UAH) -> float | None:
-    """Сума в одиницях валюти `code` -> одиниці `target` (за замовчуванням UAH)."""
+def convert_to(amount, code: int | None, lookup: dict[int, float], target: int = UAH) -> float | None:
+    """Сума у валюті `code` -> `target`; None, якщо валюта чи курс невідомі."""
     if amount is None:
         return None
     if code == target:
@@ -140,7 +144,7 @@ def convert_to(amount, code: int, lookup: dict[int, float], target: int = UAH) -
 def project_transaction(
     record: dict,
     account: str,
-    account_currency: int,
+    account_currency: int | None,
     lookup: dict[int, float],
 ) -> dict:
     """Запис витягу -> рядок кешу з копіями в minor-одиницях та одиницях."""
