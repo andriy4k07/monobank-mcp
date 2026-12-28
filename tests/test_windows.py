@@ -455,6 +455,18 @@ async def test_eternal_hold_does_not_cost_requests_forever(tmp_path):
     assert set(calls[90:]) == {1}
 
 
+async def test_cancellation_hold_does_not_trigger_rereading(tmp_path):
+    """Живий кеш 2026-12-28: «Скасування» банк віддає холдом і через 88 діб."""
+    store = CacheStore(str(tmp_path))
+    bank = FakeBank([tx("c", NOW - DAY, 100, hold=True, description="Скасування. Uklon")])
+    calls = [await crawl_at(bank, store, day) for day in range(0, 60)]
+    assert set(calls[1:]) == {1}
+    # Справжній холд поруч зі скасуванням перечитування вмикає.
+    store.add_records("acct", [tx("h", NOW, hold=True)])
+    assert await crawl_at(bank, store, 60) == 2
+    assert ids(store) == {"c"}
+
+
 # ----------------------------------------------------------------- сховище
 
 

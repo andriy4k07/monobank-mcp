@@ -66,6 +66,11 @@ def _utc_iso() -> str:
     return datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_cancellation(record: dict) -> bool:
+    """Скасування покупки: банк назавжди лишає такий запис холдом."""
+    return str(record.get("description") or "").strip().casefold().startswith("скасування")
+
+
 def _read_legacy(path: str) -> dict:
     """JSON-об'єкт старого кешу; немає файла або він пошкоджений — порожньо."""
     try:
@@ -253,12 +258,14 @@ class CacheStore:
             return _coverage(db, account)
 
     def oldest_hold(self, account: str, since: int) -> int | None:
-        """Час найстарішого непроведеного холду, не старішого за since."""
+        """Час найстарішого холду, що ще може провестися, не старішого за since."""
         with self._db() as db:
-            return db.execute(
-                "SELECT MIN(time) FROM transactions WHERE account = ? AND hold AND time >= ?",
+            rows = db.execute(
+                "SELECT time, record FROM transactions "
+                "WHERE account = ? AND hold AND time >= ? ORDER BY time",
                 (account, since),
-            ).fetchone()[0]
+            )
+            return next((t for t, r in rows if not is_cancellation(json.loads(r))), None)
 
     # --------------------------------------------------------- акаунти
 
