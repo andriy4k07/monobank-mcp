@@ -1,10 +1,34 @@
-# monobank-mcp
+<h1 align="center">monobank-mcp</h1>
 
-[English](README.md) | **Українська**
+<p align="center">
+  <strong>Особисті фінанси для AI-агентів</strong>
+</p>
 
-[![CI](https://github.com/andriy4k07/monobank-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/andriy4k07/monobank-mcp/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+<p align="center">
+  <a href="https://github.com/andriy4k07/monobank-mcp/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/andriy4k07/monobank-mcp/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/andriy4k07/monobank-mcp/actions/workflows/ci.yml"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/andriy4k07/monobank-mcp/badges/coverage.json" alt="Coverage"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11–3.14"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow" alt="License: MIT"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https://raw.githubusercontent.com/andriy4k07/monobank-mcp/main/pyproject.toml&amp;query=%24.project.version&amp;label=version" alt="Version"></a>
+  <br>
+  <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-stdio-8B5CF6" alt="MCP: stdio"></a>
+  <a href="#безпека-й-приватність"><img src="https://img.shields.io/badge/API-read--only-2EA44F" alt="API: read-only"></a>
+  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/cache-SQLite-003B57?logo=sqlite&amp;logoColor=white" alt="Cache: SQLite"></a>
+</p>
+
+<p align="center">
+  <a href="README.md"><img src="https://img.shields.io/badge/%F0%9F%87%AC%F0%9F%87%A7_English-2B2B2B?style=for-the-badge" alt="English"></a>
+  <a href="README.uk.md"><img src="https://img.shields.io/badge/%F0%9F%87%BA%F0%9F%87%A6_%D0%A3%D0%BA%D1%80%D0%B0%D1%97%D0%BD%D1%81%D1%8C%D0%BA%D0%B0-0057B7?style=for-the-badge" alt="Українська"></a>
+</p>
+
+<p align="center">
+  <a href="#швидкий-старт">Швидкий старт</a> ·
+  <a href="#інструменти">Інструменти</a> ·
+  <a href="#конфігурація">Конфігурація</a> ·
+  <a href="#безпека-й-приватність">Безпека</a>
+</p>
+
+---
 
 MCP-сервер для читання даних [monobank](https://www.monobank.ua/) через Personal API. Він завантажує історію транзакцій у локальний кеш SQLite, а AI-агент відповідає на питання про баланси, витрати й підписки.
 
