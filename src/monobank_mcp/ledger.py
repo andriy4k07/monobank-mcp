@@ -51,7 +51,11 @@ def is_refund(record: dict) -> bool:
     if str(record.get("description") or "").strip().casefold().startswith("скасування"):
         return True
     mcc = record.get("mcc")
-    return bool(mcc) and mcc not in TRANSFER_MCC and not 6000 <= mcc <= 6999 and mcc != 7995
+    # Банк дає лише цілі MCC; сміття в полі (рядок, bool, float) — не MCC:
+    # не повернення й не TypeError в аналітиці (F6).
+    if not isinstance(mcc, int) or isinstance(mcc, bool) or not mcc:
+        return False
+    return mcc not in TRANSFER_MCC and not 6000 <= mcc <= 6999 and mcc != 7995
 
 
 def _money_keys(record: dict, currency: int | None) -> set[tuple[int, int]]:

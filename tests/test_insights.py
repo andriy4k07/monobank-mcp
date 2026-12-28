@@ -12,6 +12,7 @@ from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import find_own_transfers, is_refund
 from monobank_mcp.server import create_server
 from monobank_mcp.tools.common import KYIV, convert_to, rate_lookup, to_units
+from monobank_mcp.tools.insights import _period_of
 
 from conftest import DAY, NOW, call_tool, make_client, make_config
 
@@ -151,7 +152,31 @@ async def test_counterparties(store, server):
     assert data["totalCounterparties"] == 1
 
 
-# ---------------------------------------------------------------- підписки
+# ----------------------------------------------------------------- підписки
+
+
+def test_period_of_survives_one_skipped_payment():
+    """F8: код обіцяв «один пропуск не заважає», але на коротких серіях
+    (2–3 інтервали) один поганий проміжок зривав всю підписку
+    (проба confirm2/probe_f8.py)."""
+    t = 1700000000
+    assert _period_of([t, t + 30 * DAY, t + 90 * DAY]) == "monthly"
+    assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY]) == "monthly"
+    assert _period_of([t, t + 365 * DAY, t + 1095 * DAY]) == "yearly"
+    # Довга серія терпить один довільний збій.
+    assert _period_of([t + d * DAY for d in (0, 30, 60, 90, 130)]) == "monthly"
+    # Багаторічна підписка не зникає через кілька збоїв (Apple, 45 платежів).
+    times = [t]
+    for i in range(44):
+        times.append(times[-1] + (40 if i % 10 == 5 else 30) * DAY)
+    assert _period_of(times) == "monthly"
+    # Коротка — лише пропуск: випадкові покупки не підписка.
+    assert _period_of([t, t + 29 * DAY, t + 36 * DAY]) is None
+    assert _period_of([t, t + 60 * DAY, t + 120 * DAY]) is None
+    assert _period_of([t, t + 730 * DAY]) is None
+    # Два пропуски — уже не графік.
+    assert _period_of([t, t + 30 * DAY, t + 60 * DAY, t + 120 * DAY,
+                       t + 180 * DAY]) is None
 
 
 async def test_recurring(store, server):
@@ -222,6 +247,38 @@ async def test_compare_months(store, server):
         await call_tool(server, "compare_months", {"month": "2026-01"})
     with pytest.raises(ToolError):
         await call_tool(server, "compare_months", {"month": "2025-13"})
+
+
+async def test_compare_baseline_narrowed_only_by_unfinished_account(store, server):
+    """D-6: рахунок із недочитаною історією (syncedTo=null) звужує baseline, бо
+    його нулі несправжні. Повністю завантажений — ні: до першої операції він
+    справді нічого не витрачав."""
+    for month in ("09", "10", "11"):
+        put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
+    put(store, "card", at("2025-08-20"), -100, "Магазин")  # oldest card
+    put(store, "card", at("2025-12-05"), -100, "Магазин")
+    # Другий рахунок: найстаріший запис 15 жовтня (надходження задає oldest),
+    # витрата листопада — 10 USD = 400 ₴ за курсом фікстури.
+    put(store, "usd", at("2025-10-15"), 50, "Поповнення")
+    put(store, "usd", at("2025-11-05"), -10, "Магазин")
+
+    data = await call_tool(server, "compare_months", {"accounts": "card,usd"})
+    # Історію usd не дочитано: вересень і жовтень неповні — не в baseline.
+    assert data["baselineMonths"] == ["2025-11"]
+    # average = (100 card + 400 usd) / 1, а не (100*3 + 400) / 3 = 233.33.
+    assert data["total"]["current"] == 100
+    assert data["total"]["average"] == 500.0
+
+    # Історію дочитано: старіших операцій немає, місяці повні.
+    store.mark_crawled("usd", stop_reason="empty_stop", synced_to=NOW)
+    data = await call_tool(server, "compare_months", {"accounts": "card,usd"})
+    assert data["baselineMonths"] == ["2025-09", "2025-10", "2025-11"]
+    assert data["total"]["average"] == 233.33  # (100 * 3 + 400) / 3
+
+    # Без регресії: одиночний рахунок рахує власний oldest, як раніше.
+    solo = await call_tool(server, "compare_months", {"accounts": "card"})
+    assert solo["baselineMonths"] == ["2025-09", "2025-10", "2025-11"]
+    assert solo["total"]["average"] == 100.0
 
 
 # -------------------------------------------------------------- цілі копійки
@@ -299,6 +356,10 @@ def _no_strings(value) -> None:
 
 async def test_financial_summary(store, server, monkeypatch):
     put(store, "card", at("2025-08-20"), -1, "початок кешу")
+    # D-6: syncedTo тут null, тож usd/fop теж мають сягати вересня, інакше
+    # звузять baseline. Сума 0 ні на що не впливає.
+    put(store, "usd", at("2025-08-20"), 0, "початок кешу")
+    put(store, "fop", at("2025-08-20"), 0, "початок кешу")
     for month in ("09", "10", "11"):
         put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
     put(store, "card", at("2025-12-01"), 1000, "Зарплата", mcc=4829)
@@ -398,9 +459,26 @@ async def test_conversion_uses_rate_of_transaction_day(store, server):
     (50, "Поповнення готівкою", 6011, False),
     (50, "Виграш", 7995, False),
     (50, "Невідомо", None, False),
+    # F6: банк дає лише цілі MCC; сміття в полі — не повернення й не падіння.
+    (50, "Rozetka", "5411", False),
+    (50, "Rozetka", True, False),
+    (50, "Rozetka", 5411.0, False),
 ])
 def test_is_refund(amount, description, mcc, expected):
     assert is_refund({"amount": amount, "description": description, "mcc": mcc}) is expected
+
+
+async def test_garbage_mcc_does_not_break_analytics(store, server):
+    """F6: зарахування з mcc="5411" (рядок) валіло analyze_spending і
+    get_financial_summary TypeError-ом у is_refund (проба confirm2/probe_f6.py)."""
+    store.add_records("card", [{
+        "id": "g1", "time": NOW, "amount": 150000, "mcc": "5411",
+        "description": "Rozetka",
+    }])
+    data = await call_tool(server, "analyze_spending")
+    assert data["totals"]["totalIn"] == 1500
+    data = await call_tool(server, "get_financial_summary")
+    assert (data["income"], data["refunds"]) == (1500, 0)
 
 
 async def test_summary_separates_refunds_from_income(store, server):

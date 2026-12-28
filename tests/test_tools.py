@@ -69,10 +69,32 @@ async def test_all_tools_registered(tmp_path):
     for tool in tools:
         assert tool.title, tool.name
         assert tool.description, tool.name
-        # Винятки: створює файл і змінює локальні правила категорій.
+        # Винятки: створює файл, змінює локальні правила категорій і crawl,
+        # який пише історію на диск у кеш (D-8).
         assert tool.annotations.read_only_hint is (
-            tool.name not in ("export_cache", "set_category_rule")
+            tool.name not in ("export_cache", "set_category_rule", "crawl_transactions")
         )
+
+
+# ------------------------------------------------------- описи (QC 2026-12-28)
+
+
+async def test_statement_description_matches_hour_tolerance(tmp_path):
+    """D-4: локальна межа — STATEMENT_MAX_PERIOD_SECONDS = 31 доба + 1 година
+    (config.py), тож опис інструмента має це казати, як і docs/tools-reference.md."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    desc = tools["get_statement"].description
+    assert "не довше 31 доби" in desc
+    assert "31 доба + 1 година" in desc
+
+
+async def test_cache_status_description_matches_output(tmp_path):
+    """D-7: вивід cache_status має булеве stale (tools/cache.py account_status)
+    і lastCrawlAgeSeconds — текстової позначки 'fresh' у нього немає."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    desc = tools["cache_status"].description
+    assert "fresh" not in desc
+    assert "stale" in desc and "lastCrawlAgeSeconds" in desc
 
 
 # ------------------------------------------------------------ get_client_info
@@ -136,6 +158,55 @@ async def test_statement_window_ok(tmp_path):
     assert salary["amount"] == 50000.0
     assert salary["amountUah"] == 50000.0
     assert salary["amountUnit"] == "UAH"
+
+
+async def test_statement_foreign_account_not_found_without_statement_call(
+    tmp_path, monkeypatch
+):
+    """D-3: чужий accountId — банк дає 400, а не 404, і ToolError подсказував би
+    «Перевірте період». Рахунок ловиться ДО звернення до statement-ендпоінту:
+    лічильник звернень (аналог FakeBank.calls) не здригається."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg, FakeClock())
+    server = create_server(cfg, client=client)
+    await call_tool(server, "get_client_info")  # звідси відомі рахунки
+    statement_calls = []
+
+    async def counting_statement(account, from_ts, to_ts):
+        statement_calls.append((account, from_ts, to_ts))
+        return []
+
+    monkeypatch.setattr(client, "get_statement", counting_statement)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server,
+            "get_statement",
+            {
+                "account": "ZZZ_no_such_account_0001",
+                "from_date": str(NOW - 2 * DAY),
+                "to_date": str(NOW),
+            },
+        )
+    text = str(excinfo.value)
+    assert "[NOT_FOUND] Рахунка немає серед ваших (id не знайдено в client-info)" in text
+    assert "Перевірте період" not in text
+    assert statement_calls == []
+    # Валідний формат, але невідомий id — не INVALID_ACCOUNT, а саме NOT_FOUND.
+
+
+async def test_statement_account_missing_from_cache_is_not_rejected(tmp_path):
+    """Після рестарту client-info ще не читали, а в кеші є лише інший рахунок:
+    новий власний рахунок не можна відхиляти як чужий."""
+    cfg = make_config(tmp_path)
+    CacheStore(cfg.cache_dir).mark_crawled(
+        "acct-other", stop_reason="empty_stop", synced_to=NOW
+    )
+    server = create_server(cfg, client=make_client(cfg, FakeClock()))
+    data = await call_tool(server, "get_statement", {
+        "account": "acct-uah-01",
+        "from_date": str(NOW - 2 * DAY), "to_date": str(NOW),
+    })
+    assert data["count"] > 0
 
 
 async def test_statement_rejects_over_31_days(tmp_path):
@@ -389,6 +460,18 @@ async def test_crawl_unknown_account_rejected(tmp_path):
     with pytest.raises(ToolError) as excinfo:
         await call_tool(server, "crawl_transactions", {"accounts": "acct-нет"})
     assert "acct-нет" in str(excinfo.value)
+
+
+async def test_crawl_since_after_until_rejected(tmp_path):
+    """F12: since > until — зрозуміла ToolError замість мовчазного порогу краулу."""
+    server = build(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server, "crawl_transactions",
+            {"since": str(NOW - DAY), "until": str(NOW - 10 * DAY)},
+        )
+    message = str(excinfo.value).lower()
+    assert "since" in message and "until" in message
 
 
 async def test_crawl_full_wires_full_empty_stop(tmp_path):

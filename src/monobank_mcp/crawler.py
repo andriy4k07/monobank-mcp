@@ -68,7 +68,10 @@ async def _fetch_window(
             truncated = True
             oldest -= 1
         if oldest <= frm:
-            break
+            # Повна сторінка закінчилася на нижній межі вікна: решту записів
+            # того ж часу гортання не дочитає — без позначки coverage мовчки
+            # закривав би діру з втраченим хвостом (F1).
+            return items, True
         to = oldest
         page = await client.get_statement(account, frm, to)
         items.extend(page)
@@ -203,7 +206,10 @@ async def crawl_account(
     total_added = 0
     oldest: int | None = None
     truncated = False
-    any_confirmed = bool(covered)
+    # synced_to рухає лише підтвердження самого `until`: відбитий 400-хвіст (F2)
+    # не можна видавати за повну синхронізацію, навіть якщо старіша частина
+    # вікна прочитана. Порожня відповідь банку — теж підтвердження.
+    until_confirmed = any(start <= until <= end for start, end in covered)
     rejected_ranges: list[tuple[int, int]] = []
     reached = lower  # докуди дійшли, якщо цикл не обірветься
 
@@ -223,7 +229,8 @@ async def crawl_account(
             truncated = truncated or window_truncated
             # Stale-hold purge і coverage лише для прочитаного повністю.
             confirmed = [] if window_truncated else _subtract((frm, to), rejected)
-            any_confirmed = any_confirmed or bool(confirmed)
+            if any(end >= until for _, end in confirmed):
+                until_confirmed = True
             total_added += store.add_records(  # checkpoint після вікна
                 account, items,
                 confirmed=confirmed,
@@ -265,11 +272,11 @@ async def crawl_account(
 
     # Історія пройдена до `until`, якщо читали без since або дійшли до вже
     # пройденого. Інакше між ними діра, і synced_to не рухаємо. Відбиті банком
-    # шматки видно в stats()["gaps"]. Банк не підтвердив нічого — це збій, а не
-    # кінець історії: наступний crawl має почати спочатку.
+    # шматки видно в stats()["gaps"]. Банк не підтвердив `until` — це збій, а не
+    # кінець історії: наступний crawl має спробувати знову.
     contiguous = (
-        any_confirmed if since_ts is None
-        else synced_to is not None and reached <= synced_to
+        until_confirmed
+        and (since_ts is None or (synced_to is not None and reached <= synced_to))
     )
     store.mark_crawled(
         account,

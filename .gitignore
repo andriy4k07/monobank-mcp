@@ -49,3 +49,8 @@ Thumbs.db
 
 # graphify artifacts (fully untracked)
 graphify-out/
+
+# Внутрішні нотатки передачі зміни (QC D-07: ховалися лише локальним
+# .git/info/exclude — у свіжому клоні їх можна було випадково закомітити)
+handoff/
+HANDOFF-*.md

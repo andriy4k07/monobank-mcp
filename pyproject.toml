@@ -6,10 +6,14 @@ license = "MIT"
 authors = [{ name = "andriy4k07" }]
 requires-python = ">=3.11"
 dependencies = [
-    # MCPServer замість FastMCP; верхня межа обов'язкова — 2.0.0 прибрав
-    # mcp.server.fastmcp.
+    # MCPServer замість FastMCP (імпорт із mcp.server.mcpserver): нижня межа
+    # >=2.3 — у 2.0.0 прибраний модуль mcp.server.fastmcp; верхня <3 — захист
+    # від майбутніх мажорних релізів SDK.
     "mcp>=2.3,<3",
     "httpx>=0.27,<1",
+    # Прямі `from pydantic import Field` у модулях інструментів; без власного
+    # пінга тягнулася лише транзитивно через mcp (QC P-01).
+    "pydantic>=2.12",
     # Корневой набор CA для httpx/ssl. Явный пин: сертификат импортируется
     # напрямую (client.py). Ниже 2024.7.4 — отозванные корневые CA
     # (GHSA-6q48-6c7w-9gw2).

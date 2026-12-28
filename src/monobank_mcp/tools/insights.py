@@ -43,8 +43,11 @@ _TRANSFER_PREFIX_RE = re.compile(r"^(від|кому|переказ|для)\s*:\
 
 # (назва, мін. і макс. діб між платежами, найменше платежів)
 _PERIODS = (("monthly", 26, 35, 3), ("yearly", 350, 380, 2))
-# Частка інтервалів, що мають вкластися в період (один пропуск не заважає).
+# Частка інтервалів, що мають вкластися в період. У серії, коротшій за
+# _LONG_SERIES_GAPS, дозволено один збій, і лише пропуск платежу (подвійний
+# період): інакше кілька випадкових покупок виглядали б підпискою (F8).
 _REGULAR_SHARE = 0.75
+_LONG_SERIES_GAPS = 4
 
 # Транзакція нетипова, якщо в стільки разів більша за медіану своєї категорії.
 _UNUSUAL_RATIO = 3
@@ -65,8 +68,16 @@ def _month_start(index: int) -> int:
 def _period_of(times: list[int]) -> str | None:
     gaps = [(b - a) / DAY for a, b in zip(times, times[1:])]
     for name, lo, hi, min_count in _PERIODS:
-        regular = sum(lo <= gap <= hi for gap in gaps)
-        if len(times) >= min_count and regular >= _REGULAR_SHARE * len(gaps):
+        if len(times) < min_count:
+            continue
+        broken = [gap for gap in gaps if not lo <= gap <= hi]
+        if len(gaps) >= _LONG_SERIES_GAPS:
+            regular = len(broken) <= (1 - _REGULAR_SHARE) * len(gaps)
+        else:
+            regular = not broken or (
+                len(broken) == 1 < len(gaps) and 2 * lo <= broken[0] <= 2 * hi
+            )
+        if regular:
             return name
     return None
 
@@ -162,9 +173,13 @@ def compare(
     incomplete = now_ts < end
 
     stats = store.stats()
-    oldest = min(
-        (stats[a]["oldest"] for a in selected if stats[a]["oldest"] is not None),
-        default=now_ts,
+    # D-6: рахунок із незавершеною історією (syncedTo=null) звужує baseline до
+    # завантаженого, інакше його недочитані місяці занижують середнє. У повністю
+    # завантаженого нуль до першої операції справжній — він не звужує.
+    known = [stats[a] for a in selected if stats[a]["oldest"] is not None]
+    oldest = max(
+        [min((s["oldest"] for s in known), default=now_ts)]
+        + [s["oldest"] for s in known if s["syncedTo"] is None]
     )
     # {місяць: [початок, кінець)} — лише місяці, які кеш покриває від початку.
     spans = {target: (start, start + elapsed)}
@@ -461,7 +476,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "нетипово великі транзакції (утричі більші за медіану своєї "
             "категорії). Незавершений місяць порівнюється з такою самою "
             "кількістю днів у попередніх. Місяці, яких кеш не покриває від "
-            "початку, у середнє не входять. Суми витрат — додатні, у гривнях; "
+            "початку (зокрема недочитані в рахунку із syncedTo=null), у "
+            "середнє не входять. Суми витрат — додатні, у гривнях; "
             "перекази між власними рахунками не враховуються."
         ),
         annotations=_READ_ONLY,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -19,6 +20,8 @@ from monobank_mcp.config import Config
 from monobank_mcp.crawler import crawl_account
 from monobank_mcp.tools.common import UAH, kyiv_day, parse_bound, split_csv, to_json
 from monobank_mcp.tools.currency import CURRENCY_ALPHA, nbu_by_day
+
+logger = logging.getLogger(__name__)
 
 
 # Збій не конкретного рахунку, а зв'язку чи токена: решта рахунків теж впаде.
@@ -48,6 +51,17 @@ async def refresh_nbu_rates(client: MonobankClient, store: CacheStore) -> str:
     return "ok"
 
 
+def _lock_failure(exc: sqlite3.OperationalError) -> ToolError:
+    """Не-BUSY збій блокування (пошкоджений файл, права, диск): ToolError
+    людським текстом без службових деталей і шляхів ФС; оригінал — у лог (F11)."""
+    logger.warning("crawl lock failed: %s", exc)
+    return ToolError(
+        "Не вдалося взяти блокування кешу для завантаження: перевір доступ до "
+        "MONOBANK_CACHE_DIR (права доступу, вільне місце) і повтори "
+        "crawl_transactions."
+    )
+
+
 @contextmanager
 def _single_crawl(cache_dir: str) -> Iterator[None]:
     """Один crawl на кеш: ліміт банку спільний для сервера й `monobank-mcp sync`.
@@ -55,15 +69,18 @@ def _single_crawl(cache_dir: str) -> Iterator[None]:
     Блокування SQLite працює на всіх ОС і зникає разом із процесом, що впав.
     """
     os.makedirs(cache_dir, exist_ok=True)
-    lock = sqlite3.connect(
-        os.path.join(cache_dir, "crawl.lock"), timeout=0, isolation_level=None
-    )
+    try:
+        lock = sqlite3.connect(
+            os.path.join(cache_dir, "crawl.lock"), timeout=0, isolation_level=None
+        )
+    except sqlite3.OperationalError as exc:
+        raise _lock_failure(exc) from None
     try:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-                raise
+                raise _lock_failure(exc) from None
             raise ToolError(
                 "Завантаження вже триває (інший виклик або monobank-mcp sync). "
                 "Не запускай ще одне: зачекай і перевір cache_status."
@@ -204,9 +221,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "через read_cache / analyze_spending — без мережі."
         ),
         annotations=ToolAnnotations(
-            read_only_hint=True,
+            read_only_hint=False,  # пише історію на диск у кеш (зразок export_cache)
             destructive_hint=False,
-            idempotent_hint=True,
+            idempotent_hint=True,  # upsert за id: повторний виклик безпечний
             open_world_hint=True,
         ),
     )
@@ -237,6 +254,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             raise ToolError(str(exc)) from None
         if until_ts is not None and until_ts > now_ts:
             until_ts = now_ts  # 'until' у майбутньому обрезаємо до зараз
+        if since_ts is not None and until_ts is not None and since_ts > until_ts:
+            raise ToolError(
+                "'since' пізніший за 'until': період порожній. Показник since "
+                "має бути датою, старішою за until (або прибери один із них)."
+            )
 
         return to_json(await crawl_accounts(
             client, config, accounts, since_ts, until_ts, full

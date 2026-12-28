@@ -59,6 +59,21 @@ async def test_statement_400_safeerror_no_body_echo(tmp_path):
     await client.aclose()
 
 
+async def test_statement_400_message_names_period_and_account(tmp_path):
+    """D-3: банк відповідає 400 і на прострочений період, і на чужий accountId
+    (404 для рахунків не буває) — тож підказка має називати ОБИДВІ причини."""
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, _ = handler_for((400, None, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_statement("acct-uah-01", 1, 2)
+    text = str(excinfo.value)
+    assert excinfo.value.code == "BANK_REJECTED_REQUEST"
+    assert "31" in text                # причина про період вікна
+    assert "рахунок" in text.lower()   # причина про невідомий/чужий рахунок
+    await client.aclose()
+
+
 async def test_401_does_not_leak_token(tmp_path):
     cfg = make_config(tmp_path, fixtures=False)
     handler, _ = handler_for((401, {"error": BODY_SECRET_MARKER}, {}))

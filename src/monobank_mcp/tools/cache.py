@@ -166,8 +166,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "та syncedTo (до якого моменту вся "
             "історія завантажена; null — ще не вся; прогалини не враховує), "
             "gaps (проміжки всередині історії, які банк не підтвердив; повторний "
-            "crawl_transactions пробує їх знову) та ознаку "
-            "застарівання (старше 24 годин — stale, свіжий день — fresh). "
+            "crawl_transactions пробує їх знову) та ознаки застарівання: булеве "
+            "stale (true — останній crawl старший за 24 години, null — краулу ще "
+            "не було) і вік останнього оновлення lastCrawlAgeSeconds у секундах. "
             "Використовуй перед read_cache/analyze_spending, щоб зрозуміти, чи "
             "варто спочатку оновити історію через crawl_transactions."
         ),

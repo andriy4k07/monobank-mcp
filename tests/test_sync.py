@@ -265,6 +265,20 @@ async def test_only_one_crawl_at_a_time(tmp_path):
     assert (await crawl_accounts(client, cfg))["accounts"]  # блокування знято
 
 
+async def test_crawl_lock_unopenable_is_toolerror(tmp_path, monkeypatch):
+    """F11: OperationalError на блокуванні, що не BUSY (bit-rot, права, диск),
+    — ToolError людським текстом без сирого sqlite-винятку й шляхів ФС."""
+    def broken_connect(path, *args, **kwargs):
+        raise sqlite3.OperationalError(f"disk magic is wrong: {path}")
+
+    monkeypatch.setattr("monobank_mcp.tools.crawler.sqlite3.connect", broken_connect)
+    cfg = make_config(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await crawl_accounts(make_client(cfg), cfg)
+    message = str(excinfo.value)
+    assert str(tmp_path) not in message and "disk magic" not in message
+
+
 def test_crawl_lock_dies_with_its_process(tmp_path):
     code = (
         "import os, sys; from monobank_mcp.tools.crawler import _single_crawl\n"

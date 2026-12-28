@@ -9,7 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from monobank_mcp.client import MonobankClient, SafeError
+from monobank_mcp.client import ACCOUNT_ID_RE, MonobankClient, SafeError
 from monobank_mcp.config import Config, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import categorize
@@ -24,7 +24,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         title="Виписка за період (одне вікно)",
         description=(
             "Отримати транзакції одного рахунку за одне вікно не довше 31 доби "
-            "(ліміт API monobank — довший період він відхиляє 400). Дати "
+            "(жорстка межа monobank — 31 доба + 1 година; довший період банк "
+            "відхиляє 400). Дати "
             "приймаються у форматі YYYY-MM-DD, повному ISO 8601 або unix-секундах; "
             "дата 'YYYY-MM-DD' — доба за Києвом, для to_date включно до її кінця. "
             "to_date у майбутньому обрізається до зараз. Записи найновіші перші; "
@@ -80,12 +81,26 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 "Розбий запит на вікна <=31 доби (краше — через "
                 "crawl_transactions)."
             )
+        store = CacheStore(config.cache_dir)
+        # D-3: банк на неіснуючий accountId відповідає 400, а не 404 (гілка
+        # NOT_FOUND у client.py для рахунків мертва). Ловимо чужий рахунок тут,
+        # як це робить crawl_transactions («Рахунки не знайдені в client-info»).
+        # Лише якщо client-info вже читали в цьому процесі: у кеші нового рахунку
+        # може ще не бути. Інакше запит іде до банку, а 400 називає обидві
+        # причини (період і рахунок).
+        if ACCOUNT_ID_RE.match(account or ""):
+            known = client.known_accounts
+            if known and account not in known and account not in store.iter_accounts():
+                raise ToolError(
+                    "[NOT_FOUND] Рахунка немає серед ваших (id не знайдено в "
+                    "client-info): " + account + ". Виклич get_client_info та "
+                    "візьми звідти поле id."
+                )
         try:
             items = await client.get_statement(account, from_ts, to_ts)
         except SafeError as exc:
             raise ToolError(str(exc)) from None
 
-        store = CacheStore(config.cache_dir)
         rates = load_rates(store)
         account_currency = (
             client.known_accounts.get(account, {}).get("currencyCode")

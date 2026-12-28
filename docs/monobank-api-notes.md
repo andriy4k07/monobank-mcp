@@ -81,7 +81,7 @@
 
 Основні поля елемента виписки (`StatementItem`): `id`, `time` (Unix-секунди), `description`, `mcc`/`originalMcc` (ISO 18245), `hold`, `amount`, `operationAmount`, `currencyCode`, `commissionRate`, `cashbackAmount`, `balance`, `comment`, `receiptId`, `invoiceId`, `counterEdrpou`/`counterIban`/`counterName` (останні три — вибірково, контрагентські дані).
 
-Основні поля `client-info` (`UserInfo`): `clientId`, `name` (ПІБ — ПДн), `webHookUrl` і `permissions` (сервер не віддає ніколи), `accounts[]` (`id`, `sendId`, `balance`, `creditLimit`, `type`, `currencyCode`, `cashbackType`, `maskedPan[]`, `iban`), `jars[]` (`id`, `title`, `balance`, `goal`, …), `isAdult`, `managedClients[]` (ПДн і ФОП-рахунки під керуванням — у персональному читанні не фігурують).
+Основні поля `client-info` (`UserInfo`): `clientId`, `webHookUrl` і `permissions` (сервер не віддає ніколи), `name` (ПІБ — ПДн), `accounts[]` (`id`, `sendId`, `balance`, `creditLimit`, `type`, `currencyCode`, `cashbackType`, `maskedPan[]`, `iban`), `jars[]` (`id`, `title`, `balance`, `goal`, …), `isAdult`, `managedClients[]` (ПДн і ФОП-рахунки під керуванням — у персональному читанні не фігурують).
 
 ## Помилки
 
