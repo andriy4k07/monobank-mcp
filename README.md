@@ -99,7 +99,7 @@ MONOBANK_API_KEY_FILE=~/.config/monobank/token MONOBANK_REQUEST_INTERVAL=3.0 \
   .venv/bin/monobank-mcp sync
 ```
 
-`sync` refreshes currency rates, crawls all accounts, prints JSON and exits with code 1 on any error. It also suits cron: see [the example](docs/getting-started.md#6-фонова-синхронізація). Do not run it at the same time as `crawl_transactions`, because each process has its own rate limiter.
+`sync` refreshes currency rates, crawls all accounts, prints JSON and exits with code 1 on any error. It also suits cron: see [the example](docs/getting-started.md#6-фонова-синхронізація). Only one crawl runs per cache at a time: a second one stops with an error right away.
 
 ### 5. Ask
 
