@@ -116,7 +116,7 @@ MONOBANK_API_KEY_FILE=~/.config/monobank/token MONOBANK_REQUEST_INTERVAL=3.0 .ve
 0 3 * * * MONOBANK_API_KEY_FILE=/home/user/.config/monobank/token /home/user/monobank-mcp/.venv/bin/monobank-mcp sync >> /home/user/.cache/monobank-mcp/sync.log 2>&1
 ```
 
-Файл токена — лише для власника (`chmod 600`). Не запускайте `sync` одночасно з `crawl_transactions`: бакет запитів діє в межах процесу, і два процеси разом перевищать ліміт банку.
+Файл токена — лише для власника (`chmod 600`). Якщо в цей момент уже працює `crawl_transactions`, `sync` одразу завершиться з кодом 1 і повідомленням «Завантаження вже триває»: це захист ліміту банку, дані дочитає наступний запуск.
 
 ## Типові проблеми
 

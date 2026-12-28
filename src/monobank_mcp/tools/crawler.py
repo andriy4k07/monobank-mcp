@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
@@ -44,6 +48,31 @@ async def refresh_nbu_rates(client: MonobankClient, store: CacheStore) -> str:
     return "ok"
 
 
+@contextmanager
+def _single_crawl(cache_dir: str) -> Iterator[None]:
+    """Один crawl на кеш: ліміт банку спільний для сервера й `monobank-mcp sync`.
+
+    Блокування SQLite працює на всіх ОС і зникає разом із процесом, що впав.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    lock = sqlite3.connect(
+        os.path.join(cache_dir, "crawl.lock"), timeout=0, isolation_level=None
+    )
+    try:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            raise ToolError(
+                "Завантаження вже триває (інший виклик або monobank-mcp sync). "
+                "Не запускай ще одне: зачекай і перевір cache_status."
+            ) from None
+        yield
+    finally:
+        lock.close()
+
+
 async def crawl_accounts(
     client: MonobankClient,
     config: Config,
@@ -53,6 +82,18 @@ async def crawl_accounts(
     full: bool = False,
 ) -> dict:
     """Тіло crawl_transactions — спільне для інструмента й `monobank-mcp sync`."""
+    with _single_crawl(config.cache_dir):
+        return await _crawl_accounts(client, config, accounts, since_ts, until_ts, full)
+
+
+async def _crawl_accounts(
+    client: MonobankClient,
+    config: Config,
+    accounts: str,
+    since_ts: int | None,
+    until_ts: int | None,
+    full: bool,
+) -> dict:
     now_ts = int(client.now())
     try:
         info = await client.get_client_info()

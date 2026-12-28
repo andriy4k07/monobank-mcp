@@ -63,8 +63,8 @@ async def _sync(config) -> int:
     from monobank_mcp.tools.crawler import ToolError, crawl_accounts
     from monobank_mcp.tools.currency import normalize_entry
 
-    # shortcut: rate limiter живе в процесі — sync поруч із сервером ділить квоту
-    # банку наосліп; потрібен міжпроцесний ліміт, якщо почнуться 429.
+    # shortcut: другий crawl відсікає crawl.lock, але решта запитів сервера ділить
+    # квоту банку наосліп; міжпроцесний ліміт — якщо почнуться 429.
     client = MonobankClient(config)
     try:
         try:

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 
 import httpx
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from monobank_mcp.__main__ import main
 from monobank_mcp.cache import DB_NAME, CacheStore
 from monobank_mcp.client import SafeError
-from monobank_mcp.tools.crawler import refresh_nbu_rates
+from monobank_mcp.tools.crawler import _single_crawl, crawl_accounts, refresh_nbu_rates
 
 from conftest import DAY, FIXTURES_DIR, NOW, make_client, make_config
 from test_windows import FakeBank, crawl, ids, tx
@@ -251,3 +254,30 @@ async def test_floor_of_young_account_is_found_cheaply(tmp_path, age):
         bank.calls.clear()
         await crawl(bank, store)
         assert len(bank.calls) <= 8  # далі межу майже не чіпаємо
+
+
+async def test_only_one_crawl_at_a_time(tmp_path):
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+    with _single_crawl(cfg.cache_dir):
+        with pytest.raises(ToolError, match="вже триває"):
+            await crawl_accounts(client, cfg)
+    assert (await crawl_accounts(client, cfg))["accounts"]  # блокування знято
+
+
+def test_crawl_lock_dies_with_its_process(tmp_path):
+    code = (
+        "import os, sys; from monobank_mcp.tools.crawler import _single_crawl\n"
+        "with _single_crawl(sys.argv[1]):\n"
+        "    print('locked', flush=True); sys.stdin.read(1); os._exit(9)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", code, str(tmp_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    assert child.stdout.readline().strip() == b"locked"
+    with pytest.raises(ToolError), _single_crawl(str(tmp_path)):
+        pass
+    child.communicate(b"x")
+    with _single_crawl(str(tmp_path)):
+        pass
