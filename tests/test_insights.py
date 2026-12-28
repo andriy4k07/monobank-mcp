@@ -238,6 +238,32 @@ async def test_compare_months(store, server):
         await call_tool(server, "compare_months", {"month": "2025-13"})
 
 
+async def test_compare_baseline_requires_every_selected_account(store, server):
+    """D-6: базовий місяць рахується лише коли КОЖЕН вибраний рахунок покриває
+    його від початку (oldest = MAX по акаунтах). Інакше нулі молодого рахунку
+    в місяцях до його появи занижують average (кейс жокея: 2026-07/06)."""
+    for month in ("09", "10", "11"):
+        put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
+    put(store, "card", at("2025-08-20"), -100, "Магазин")  # oldest card
+    put(store, "card", at("2025-12-05"), -100, "Магазин")
+    # Молодий рахунок: з'явився 15 жовтня (надходження задає oldest),
+    # витрата листопада — 10 USD = 400 ₴ за курсом фікстури.
+    put(store, "usd", at("2025-10-15"), 50, "Поповнення")
+    put(store, "usd", at("2025-11-05"), -10, "Магазин")
+
+    data = await call_tool(server, "compare_months", {"accounts": "card,usd"})
+    # Вересень і жовтень young-рахунок не покриває від початку — не в baseline.
+    assert data["baselineMonths"] == ["2025-11"]
+    # average = (100 card + 400 usd) / 1, а не (100*3 + 400) / 3 = 233.33.
+    assert data["total"]["current"] == 100
+    assert data["total"]["average"] == 500.0
+
+    # Без регресії: одиночний рахунок рахує власний oldest, як раніше.
+    solo = await call_tool(server, "compare_months", {"accounts": "card"})
+    assert solo["baselineMonths"] == ["2025-09", "2025-10", "2025-11"]
+    assert solo["total"]["average"] == 100.0
+
+
 # -------------------------------------------------------------- цілі копійки
 
 
@@ -313,6 +339,11 @@ def _no_strings(value) -> None:
 
 async def test_financial_summary(store, server, monkeypatch):
     put(store, "card", at("2025-08-20"), -1, "початок кешу")
+    # D-6: baseline-місяць вимагає покриття від початку КОЖНИМ вибраним
+    # рахунком — usd/fop теж повинні сягати вересня, інакше нульові суми
+    # young-рахунків викинули б базові місяці. Сума 0 ні на що не впливає.
+    put(store, "usd", at("2025-08-20"), 0, "початок кешу")
+    put(store, "fop", at("2025-08-20"), 0, "початок кешу")
     for month in ("09", "10", "11"):
         put(store, "card", at(f"2025-{month}-05"), -100, "Магазин")
     put(store, "card", at("2025-12-01"), 1000, "Зарплата", mcc=4829)
