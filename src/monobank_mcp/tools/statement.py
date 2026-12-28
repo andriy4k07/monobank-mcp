@@ -9,7 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from monobank_mcp.client import MonobankClient, SafeError
+from monobank_mcp.client import ACCOUNT_ID_RE, MonobankClient, SafeError
 from monobank_mcp.config import Config, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import categorize
@@ -80,12 +80,26 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 "Розбий запит на вікна <=31 доби (краше — через "
                 "crawl_transactions)."
             )
+        store = CacheStore(config.cache_dir)
+        # D-3: банк на неіснуючий accountId відповідає 400, а не 404 (гілка
+        # NOT_FOUND у client.py для рахунків мертва). Ловимо чужий рахунок тут,
+        # як це робить crawl_transactions («Рахунки не знайдені в client-info»).
+        # Нещодавні рахунки беремо з client-info цього процесу та з кеша; якщо
+        # ще нічого не відомо — неперевірений запит іде до банку, а 400 вже
+        # називає обидві причини (період і рахунок).
+        if ACCOUNT_ID_RE.match(account or ""):
+            known = set(client.known_accounts) | set(store.iter_accounts())
+            if known and account not in known:
+                raise ToolError(
+                    "[NOT_FOUND] Рахунка немає серед ваших (id не знайдено в "
+                    "client-info): " + account + ". Виклич get_client_info та "
+                    "візьми звідти поле id."
+                )
         try:
             items = await client.get_statement(account, from_ts, to_ts)
         except SafeError as exc:
             raise ToolError(str(exc)) from None
 
-        store = CacheStore(config.cache_dir)
         rates = load_rates(store)
         account_currency = (
             client.known_accounts.get(account, {}).get("currencyCode")

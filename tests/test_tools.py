@@ -138,6 +138,40 @@ async def test_statement_window_ok(tmp_path):
     assert salary["amountUnit"] == "UAH"
 
 
+async def test_statement_foreign_account_not_found_without_statement_call(
+    tmp_path, monkeypatch
+):
+    """D-3: чужий accountId — банк дає 400, а не 404, і ToolError подсказував би
+    «Перевірте період». Рахунок ловиться ДО звернення до statement-ендпоінту:
+    лічильник звернень (аналог FakeBank.calls) не здригається."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg, FakeClock())
+    server = create_server(cfg, client=client)
+    await call_tool(server, "get_client_info")  # звідси відомі рахунки
+    statement_calls = []
+
+    async def counting_statement(account, from_ts, to_ts):
+        statement_calls.append((account, from_ts, to_ts))
+        return []
+
+    monkeypatch.setattr(client, "get_statement", counting_statement)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server,
+            "get_statement",
+            {
+                "account": "ZZZ_no_such_account_0001",
+                "from_date": str(NOW - 2 * DAY),
+                "to_date": str(NOW),
+            },
+        )
+    text = str(excinfo.value)
+    assert "[NOT_FOUND] Рахунка немає серед ваших (id не знайдено в client-info)" in text
+    assert "Перевірте період" not in text
+    assert statement_calls == []
+    # Валідний формат, але невідомий id — не INVALID_ACCOUNT, а саме NOT_FOUND.
+
+
 async def test_statement_rejects_over_31_days(tmp_path):
     server = build(tmp_path)
     with pytest.raises(ToolError) as excinfo:
