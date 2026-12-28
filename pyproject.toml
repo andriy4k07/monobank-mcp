@@ -1,6 +1,6 @@
 [project]
 name = "monobank-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for the monobank Personal API: read-only accounts, statements, cache and spending analytics"
 license = "MIT"
 authors = [{ name = "andriy4k07" }]
