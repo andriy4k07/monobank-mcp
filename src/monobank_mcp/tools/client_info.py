@@ -39,7 +39,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         description=(
             "Отримати з monobank список рахунків клієнта: id рахунку,Masked PAN, "
             "валюта (980 гривня, 840 долар, 978 євро) з символом, баланс і "
-            "кредитний ліміт (копійки в полі *_minor, гривні/долари/євро — у полі "
+            "кредитний ліміт (копійки в полі *Minor, гривні/долари/євро — у полі "
             "без суфікса), тип рахунку (black/white/fop тощо), IBAN, а також "
             "банки-сховища (jars) з метою накопичення. ПІБ та IBAN замасковані, "
             "якщо власник не вимкнув це в MONOBANK_MASK_PII. Технічні поля "
@@ -104,7 +104,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "accounts": accounts,
             "jars": jars,
             "amountNote": (
-                "Суми в полі *_minor — мінімальні одиниці валюти (копійки/центи); "
+                "Суми в полі *Minor — мінімальні одиниці валюти (копійки/центи); "
                 "суми без суфікса — одиниці валюти (ділення на 100)."
             ),
             "privacyNote": (
