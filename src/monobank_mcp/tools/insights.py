@@ -43,9 +43,10 @@ _TRANSFER_PREFIX_RE = re.compile(r"^(від|кому|переказ|для)\s*:\
 
 # (назва, мін. і макс. діб між платежами, найменше платежів)
 _PERIODS = (("monthly", 26, 35, 3), ("yearly", 350, 380, 2))
-# Від стількох інтервалів серія лишається регулярною з одним довільним збоєм.
-# У коротшій збій має бути саме пропуском платежу (подвійний період), інакше
-# кілька випадкових покупок виглядали б підпискою (F8).
+# Частка інтервалів, що мають вкластися в період. У серії, коротшій за
+# _LONG_SERIES_GAPS, дозволено один збій, і лише пропуск платежу (подвійний
+# період): інакше кілька випадкових покупок виглядали б підпискою (F8).
+_REGULAR_SHARE = 0.75
 _LONG_SERIES_GAPS = 4
 
 # Транзакція нетипова, якщо в стільки разів більша за медіану своєї категорії.
@@ -70,9 +71,13 @@ def _period_of(times: list[int]) -> str | None:
         if len(times) < min_count:
             continue
         broken = [gap for gap in gaps if not lo <= gap <= hi]
-        if not broken or len(broken) == 1 < len(gaps) and (
-            len(gaps) >= _LONG_SERIES_GAPS or 2 * lo <= broken[0] <= 2 * hi
-        ):
+        if len(gaps) >= _LONG_SERIES_GAPS:
+            regular = len(broken) <= (1 - _REGULAR_SHARE) * len(gaps)
+        else:
+            regular = not broken or (
+                len(broken) == 1 < len(gaps) and 2 * lo <= broken[0] <= 2 * hi
+            )
+        if regular:
             return name
     return None
 

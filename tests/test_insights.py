@@ -165,6 +165,11 @@ def test_period_of_survives_one_skipped_payment():
     assert _period_of([t, t + 365 * DAY, t + 1095 * DAY]) == "yearly"
     # Довга серія терпить один довільний збій.
     assert _period_of([t + d * DAY for d in (0, 30, 60, 90, 130)]) == "monthly"
+    # Багаторічна підписка не зникає через кілька збоїв (Apple, 45 платежів).
+    times = [t]
+    for i in range(44):
+        times.append(times[-1] + (40 if i % 10 == 5 else 30) * DAY)
+    assert _period_of(times) == "monthly"
     # Коротка — лише пропуск: випадкові покупки не підписка.
     assert _period_of([t, t + 29 * DAY, t + 36 * DAY]) is None
     assert _period_of([t, t + 60 * DAY, t + 120 * DAY]) is None
