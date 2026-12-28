@@ -1,4 +1,4 @@
-"""Тесты 8 інструментів через публічний MCPServer.call_tool на фікстурах.
+"""Тесты інструментів через публічний MCPServer.call_tool на фікстурах.
 
 Мережі немає (MONOBANK_FIXTURES_DIR), часу теж справжнього немає: now/sleep
 ін'єктовані (conftest.FakeClock). Суми нижче пораховані вручну від фікстур
@@ -34,6 +34,11 @@ EXPECTED_TOOLS = {
     "export_cache",
     "analyze_spending",
     "cache_status",
+    "analyze_counterparties",
+    "find_recurring",
+    "compare_months",
+    "set_category_rule",
+    "list_category_rules",
 }
 
 
@@ -56,15 +61,17 @@ async def seed(tmp_path, *, page_limit=500, accounts="acct-uah-01,acct-usd-02"):
 # ----------------------------------------------------------------- реєстрація
 
 
-async def test_all_eight_tools_registered(tmp_path):
+async def test_all_tools_registered(tmp_path):
     server = build(tmp_path)
     tools = await server.list_tools()
     assert {t.name for t in tools} == EXPECTED_TOOLS
     for tool in tools:
         assert tool.title, tool.name
         assert tool.description, tool.name
-        # export_cache створює файл — єдиний виняток.
-        assert tool.annotations.read_only_hint is (tool.name != "export_cache")
+        # Винятки: створює файл і змінює локальні правила категорій.
+        assert tool.annotations.read_only_hint is (
+            tool.name not in ("export_cache", "set_category_rule")
+        )
 
 
 # ------------------------------------------------------------ get_client_info
@@ -197,8 +204,7 @@ async def test_currency_rates_official_shape_and_cached(tmp_path):
     unknown = next(r for r in data["rates"] if r["currencyCodeA"] == 986)
     assert unknown["currencyA"] is None and unknown["pair"] == "986/UAH"
     assert data["ignoredEntries"] == 0
-    snapshot = os.path.join(cfg.cache_dir, "currency-snapshot.json")
-    assert os.path.isfile(snapshot)
+    assert CacheStore(cfg.cache_dir).load_currency_rates() == data["rates"]
 
 
 # Приватівський формат (ПриватБанк API), помилково вважався monobank-ним.
@@ -522,7 +528,7 @@ async def test_analyze_month_is_kyiv_month(tmp_path):
     store = CacheStore(str(tmp_path / "cache"))
     # 2025-10-31T22:30Z — це вже 1 листопада, 00:30 за Києвом.
     store.add_records("a", [{"id": "x", "time": 1761949800, "amount": -100}])
-    store.set_account_currency("a", 980)
+    store.set_account("a", currency=980)
     data = await call_tool(server, "analyze_spending", {"group_by": "month"})
     assert data["top"][0]["group"] == "2025-11"
 
@@ -533,7 +539,7 @@ async def test_export_csv_neutralizes_formula(tmp_path):
     store.add_records("a", [
         {"id": "x", "time": NOW, "amount": -100, "description": "=HYPERLINK(1)"},
     ])
-    store.set_account_currency("a", 980)
+    store.set_account("a", currency=980)
     out = await call_tool(server, "export_cache", {"path": "f.csv"})
     with open(out["path"], encoding="utf-8-sig", newline="") as f:
         row = next(csv.DictReader(f))
@@ -550,7 +556,7 @@ async def test_crawl_error_keeps_other_accounts(tmp_path, code, second):
     client = make_client(cfg)
 
     async def info():
-        client.account_currencies.update({"bad": 840, "fop": 980})
+        client.known_accounts.update(bad={"currencyCode": 840}, fop={"currencyCode": 980})
         return {"accounts": [
             {"id": "bad", "type": "black"}, {"id": "fop", "type": "fop"},
         ]}
