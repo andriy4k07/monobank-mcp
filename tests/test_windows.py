@@ -351,6 +351,22 @@ async def test_incremental_all_400_tail_does_not_move_synced(tmp_path):
     assert store.synced_to("acct") == coverage_end  # НЕ now
 
 
+@pytest.mark.parametrize("mode", [{}, {"full": True}, {"since_ts": NOW - 60 * DAY}])
+async def test_rejected_top_of_window_does_not_move_synced(tmp_path, mode):
+    """Clock skew: годинник хоста на 10 хв попереду, банк відбиває лише верх
+    вікна, а старішу частину віддає. synced_to=now приховав би останні ~2 доби."""
+    synced = NOW - DAY
+    store = seed_covered(tmp_path, coverage_end=NOW - 31 * DAY)
+    store.mark_crawled("acct", stop_reason="incremental", synced_to=synced)
+    bank = TailRejectBank(
+        [tx("read", NOW - 10 * DAY), tx("today", NOW - 3600)], reject_above=NOW - 600
+    )
+    result = await crawl(bank, store, **mode)
+    assert "read" in ids(store) and "today" not in ids(store)
+    assert result["rejectedRanges"]
+    assert store.synced_to("acct") == synced
+
+
 async def test_incremental_empty_tail_still_moves_synced(tmp_path):
     """Регресія-захист: звичайний тихий інкремент («підтверджено порожньо»)
     мусить і далі рухати synced_to — 400-хвіст тут ні при чому."""
@@ -377,7 +393,7 @@ async def test_incremental_hole_heal_below_top_does_not_move_synced(tmp_path):
     """Регресія F2 (case a3 проби recheck1 regress.py): той самий інкремент
     докачує відому діру ВСЕРЕДИНІ coverage, але банк 400-ить УСІ нові вікна
     над coverage_top. Підтвердження дірки нижче топу не доводить, що хвіст до
-    `until` прочитаний: any_confirmed рахує лише вікна з `to > coverage_top`
+    `until` прочитаний: потрібне підтвердження самого `until`
     (crawler.py), тож synced_to лишається на старому місці."""
     coverage_top = NOW - 35 * DAY
     store = CacheStore(str(tmp_path))
