@@ -252,6 +252,14 @@ class CacheStore:
         with self._db() as db:
             return _coverage(db, account)
 
+    def oldest_hold(self, account: str, since: int) -> int | None:
+        """Час найстарішого непроведеного холду, не старішого за since."""
+        with self._db() as db:
+            return db.execute(
+                "SELECT MIN(time) FROM transactions WHERE account = ? AND hold AND time >= ?",
+                (account, since),
+            ).fetchone()[0]
+
     # --------------------------------------------------------- акаунти
 
     def set_account(

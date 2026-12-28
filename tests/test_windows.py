@@ -414,6 +414,47 @@ async def test_incremental_hole_heal_below_top_does_not_move_synced(tmp_path):
     assert store.synced_to("acct") == coverage_top  # НЕ now: хвіст не прочитаний
 
 
+# ------------------------------------------- холди, проведені після 30 діб (F5)
+
+
+async def crawl_at(bank, store, day: int) -> int:
+    """Crawl у день NOW + day; повертає число запитів."""
+    before = len(bank.calls)
+    await crawl_account(
+        bank, store, "acct", now_ts=NOW + day * DAY, empty_stop=12, page_limit=bank.cap
+    )
+    return len(bank.calls) - before
+
+
+@pytest.mark.parametrize("settled", [
+    {"id": "h", "time": NOW - DAY},        # той самий id і час, нова сума
+    {"id": "s", "time": NOW + 60 * DAY},   # новий id: холд зникає з виписки
+])
+async def test_hold_settled_after_overlap_is_replaced(tmp_path, settled):
+    store = CacheStore(str(tmp_path))
+    old = tx("old", NOW - 40 * DAY)
+    hold = tx("h", NOW - DAY, -10000, hold=True)
+    for day in (0, 20, 40, 60):
+        await crawl_at(FakeBank([old, hold]), store, day)
+    assert store.coverage("acct")[-1][1] > hold["time"]  # холд уже під coverage
+    bank = FakeBank([old, tx(amount=-12000, hold=False, **{"tx_id": settled["id"],
+                                                          "time": settled["time"]})])
+    await crawl_at(bank, store, 61)
+    assert [(r["id"], r["hold"], r["amount"]) for r in store.load_account("acct")
+            if r["id"] != "old"] == [(settled["id"], False, -12000)]
+    assert store.stats()["acct"]["gaps"] == []
+    # Холду більше немає — знову один запит на оновлення.
+    assert await crawl_at(bank, store, 62) == 1
+
+
+async def test_eternal_hold_does_not_cost_requests_forever(tmp_path):
+    store = CacheStore(str(tmp_path))
+    bank = FakeBank([tx("h", NOW - DAY, hold=True)])
+    calls = [await crawl_at(bank, store, day) for day in range(0, 121)]
+    assert max(calls[1:]) == 3   # холд до 90 діб: щонайбільше три вікна
+    assert set(calls[90:]) == {1}
+
+
 # ----------------------------------------------------------------- сховище
 
 
