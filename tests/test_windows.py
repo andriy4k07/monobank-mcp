@@ -373,6 +373,31 @@ async def test_incremental_rejected_run_keeps_incremental_stop(tmp_path):
     assert store.synced_to("acct") == coverage_end
 
 
+async def test_incremental_hole_heal_below_top_does_not_move_synced(tmp_path):
+    """Регресія F2 (case a3 проби recheck1 regress.py): той самий інкремент
+    докачує відому діру ВСЕРЕДИНІ coverage, але банк 400-ить УСІ нові вікна
+    над coverage_top. Підтвердження дірки нижче топу не доводить, що хвіст до
+    `until` прочитаний: any_confirmed рахує лише вікна з `to > coverage_top`
+    (crawler.py), тож synced_to лишається на старому місці."""
+    coverage_top = NOW - 35 * DAY
+    store = CacheStore(str(tmp_path))
+    store.add_records(
+        "acct",
+        [tx("old1", NOW - 200 * DAY)],
+        confirmed=[(NOW - 210 * DAY, NOW - 100 * DAY),
+                   (NOW - 90 * DAY, coverage_top)],
+        settled_before=NOW,
+    )
+    store.mark_crawled("acct", stop_reason="empty_stop", synced_to=coverage_top)
+    bank = TailRejectBank([tx("hole", NOW - 95 * DAY)], reject_above=coverage_top)
+    result = await crawl(bank, store)
+    assert "hole" in ids(store)  # дірка все одно докачана
+    assert result["count"] == 1
+    assert result["stopReason"] == "incremental"
+    assert result["rejectedRanges"], "400-хвіст має бути зафіксований"
+    assert store.synced_to("acct") == coverage_top  # НЕ now: хвіст не прочитаний
+
+
 # ----------------------------------------------------------------- сховище
 
 
