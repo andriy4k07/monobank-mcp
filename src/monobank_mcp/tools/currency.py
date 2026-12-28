@@ -5,7 +5,10 @@ api.monobank.ua 2026-12-28): {"currencyCodeA": 840, "currencyCodeB": 980,
 "date": <unix>, "rateBuy": .., "rateSell": .., "rateCross": .. (опційно)} —
 НЕ приватівський {cCode, cName, cBuy, cSell, cRate, rateDate}. Запис без
 числових кодів пари або без жодного курсу (наприклад приватівської форми)
-ігнорується повністю: жодних «тихих null» у виводі й у кеші.
+ігнорується повністю. Натомість у валідного запису rateBuy/rateSell можуть
+бути null: monobank віддає деякі пари (наприклад GBP/UAH) лише через
+rateCross — конвертація (common.rate_lookup) бере його, тож null у цих
+полях — норма, а не прихована помилка.
 """
 
 from __future__ import annotations
