@@ -1,0 +1,58 @@
+[
+ {
+  "id": "usd-001",
+  "time": 1765827200,
+  "description": "Клієнт: Firm Example",
+  "mcc": 6012,
+  "originalMcc": 6012,
+  "amount": 10000,
+  "operationAmount": 10000,
+  "currencyCode": 840,
+  "commissionRate": 0,
+  "cashbackAmount": 0,
+  "balance": 10000,
+  "hold": false
+ },
+ {
+  "id": "usd-002",
+  "time": 1765740800,
+  "description": "Steam",
+  "mcc": 5734,
+  "originalMcc": 5734,
+  "amount": -5000,
+  "operationAmount": -5000,
+  "currencyCode": 840,
+  "commissionRate": 0,
+  "cashbackAmount": 0,
+  "balance": 5000,
+  "hold": false
+ },
+ {
+  "id": "usd-003",
+  "time": 1765136000,
+  "description": "Netflix",
+  "mcc": 5815,
+  "originalMcc": 5815,
+  "amount": -1000,
+  "operationAmount": -1000,
+  "currencyCode": 840,
+  "commissionRate": 0,
+  "cashbackAmount": 0,
+  "balance": 4000,
+  "hold": false
+ },
+ {
+  "id": "usd-004",
+  "time": 1764272000,
+  "description": "Повернення: Steam",
+  "mcc": 5734,
+  "originalMcc": 5734,
+  "amount": 2500,
+  "operationAmount": 2500,
+  "currencyCode": 840,
+  "commissionRate": 0,
+  "cashbackAmount": 0,
+  "balance": 6500,
+  "hold": false
+ }
+]

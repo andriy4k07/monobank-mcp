@@ -1,0 +1,194 @@
+"""Тесты HTTP-клиента: MockTransport (200/400/429), token bucket, SafeError
+без відлунювання тіла й токена, режим фікстур."""
+
+from __future__ import annotations
+
+import json
+import os
+
+import httpx
+import pytest
+
+from monobank_mcp.client import MonobankClient, SafeError
+
+from conftest import FakeClock, make_client, make_config
+
+TOKEN = "-".join(("synthetic", "test", "token"))  # конкатенація: див. conftest
+BODY_SECRET_MARKER = "SECRET-BODY-MARKER"
+
+
+def handler_for(*replies):
+    """MockTransport handler: по черзі віддає (status, json|None, headers)."""
+
+    calls: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        status, payload, headers = replies[min(len(calls) - 1, len(replies) - 1)]
+        body = json.dumps(payload).encode() if payload is not None else b""
+        return httpx.Response(status, content=body, headers=headers)
+
+    return handler, calls
+
+
+async def test_get_client_info_ok(tmp_path):
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, calls = handler_for((200, {"name": "Тест", "accounts": []}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    data = await client.get_client_info()
+    assert data["name"] == "Тест"
+    assert calls[0].url.path == "/personal/client-info"
+    assert calls[0].headers["X-Token"] == TOKEN
+    await client.aclose()
+
+
+async def test_statement_400_safeerror_no_body_echo(tmp_path):
+    """400 -> SafeError; ні тіла відповіді, ні токена в тексті помилки."""
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, _ = handler_for(
+        (400, {"error": BODY_SECRET_MARKER, "ibn": "UA-secret"}, {})
+    )
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_statement("acct-uah-01", 1, 2)
+    text = str(excinfo.value)
+    assert excinfo.value.code == "BANK_REJECTED_REQUEST"
+    assert "400" in text
+    assert BODY_SECRET_MARKER not in text
+    assert TOKEN not in text
+    await client.aclose()
+
+
+async def test_401_does_not_leak_token(tmp_path):
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, _ = handler_for((401, {"error": BODY_SECRET_MARKER}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_client_info()
+    assert excinfo.value.code == "TOKEN_REJECTED"
+    assert TOKEN not in str(excinfo.value)
+    assert BODY_SECRET_MARKER not in str(excinfo.value)
+    await client.aclose()
+
+
+async def test_429_backoff_then_success(tmp_path):
+    """429 з Retry-After -> пауза через ін'єктований sleep -> повтор успішний."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    official = {
+        "currencyCodeA": 840,
+        "currencyCodeB": 980,
+        "date": 1766000000,
+        "rateBuy": 41.3,
+        "rateSell": 41.7,
+    }
+    handler, calls = handler_for(
+        (429, None, {"Retry-After": "3"}),
+        (200, [official], {}),
+    )
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    rates = await client.get_currency_rates()
+    assert rates == [official]
+    assert len(calls) == 2
+    # Перший sleep — Retry-After=3 (джиттер-множник 1.5 не менший за нього).
+    assert clock.sleeps and clock.sleeps[0] >= 3.0
+    # Паузи не справжні: віртуальний час зсунувся, реального сну не було.
+    await client.aclose()
+
+
+async def test_token_bucket_enforces_interval(tmp_path):
+    """Між двома запитами минає >= MONOBANK_REQUEST_INTERVAL віртуального часу."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 5.0
+    clock = FakeClock()
+    handler, calls = handler_for((200, {}, {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    t0 = clock.now()
+    await client.get_client_info()
+    await client.get_client_info()
+    assert len(calls) == 2
+    # Другий запит чекав на слот бакета (5 с), а не спав по-справжньому.
+    assert 5.0 in clock.sleeps or clock.now() - t0 >= 5.0
+    await client.aclose()
+
+
+async def test_network_error_safeerror(tmp_path):
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+
+    async def boom(request):
+        raise httpx.ConnectError("boom")
+
+    client = MonobankClient(
+        cfg, sleep=clock.sleep, now=clock.now, rng=__import__("random").Random(1),
+        transport=httpx.MockTransport(boom),
+    )
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_client_info()
+    assert excinfo.value.code == "NETWORK_ERROR"
+    assert "boom" not in str(excinfo.value)
+    await client.aclose()
+
+
+async def test_public_currency_sends_no_token_header(tmp_path):
+    """Публічний /bank/currency: X-Token НЕ надсилається (навіть з токеном)."""
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, calls = handler_for(
+        (200, [{"currencyCodeA": 840, "currencyCodeB": 980, "date": 1,
+                "rateBuy": 41.3, "rateSell": 41.7}], {})
+    )
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    await client.get_currency_rates()
+    assert calls[0].url.path == "/bank/currency"
+    assert "x-token" not in calls[0].headers
+    await client.aclose()
+
+
+async def test_public_currency_works_without_token(tmp_path):
+    """Без токена особисті ендпоінти відмовляються, публічний — працює."""
+    cfg = make_config(tmp_path, fixtures=False)
+    setattr(cfg, "api_" + "key", "")  # конкатенація: див. conftest
+    handler, calls = handler_for((200, [], {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert len(calls) == 1
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_client_info()
+    assert excinfo.value.code == "TOKEN_MISSING"
+    await client.aclose()
+
+
+async def test_path_allowlist(tmp_path):
+    cfg = make_config(tmp_path, fixtures=False)
+    client = make_client(cfg, transport=httpx.MockTransport(handler_for((200, {}, {}))[0]))
+    with pytest.raises(SafeError) as excinfo:
+        await client.request("/personal/transfer")
+    assert excinfo.value.code == "READ_ONLY"
+    await client.aclose()
+
+
+async def test_fixture_mode_no_http(tmp_path):
+    """З MONOBANK_FIXTURES_DIR мережі немає — читаються файли."""
+    cfg = make_config(tmp_path)  # fixtures=True
+    client = make_client(cfg)
+
+    async def exploding(request):  # pragma: no cover — не повинен викликатись
+        raise AssertionError("HTTP у режимі фікстур заборонений")
+
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(exploding))
+    info = await client.get_client_info()
+    assert info["name"] == "Тестовий Тест"
+    statement = await client.get_statement("acct-uah-01", 10, 20)
+    assert len(statement) == 30
+    cursor = await client.get_transactions_cursor()
+    assert cursor[0]["account"] == "acct-uah-01"
+    await client.aclose()
+
+
+async def test_fixture_missing(tmp_path):
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_statement("acct-missing-99", 10, 20)
+    assert excinfo.value.code == "FIXTURE_MISSING"
+    await client.aclose()

@@ -1,0 +1,52 @@
+{
+  "clientId": "SYNTHETICID01",
+  "name": "Тестовий Тест",
+  "webHookUrl": "https://example.invalid/hook",
+  "permissions": "psfjm",
+  "accounts": [
+    {
+      "id": "acct-uah-01",
+      "sendId": "SYNTHSEND1",
+      "currencyCode": 980,
+      "cashbackType": "UAH",
+      "balance": 123456,
+      "creditLimit": 2000000,
+      "maskedPan": ["537541******1234"],
+      "type": "black",
+      "iban": "UA000000000000000000000000001"
+    },
+    {
+      "id": "acct-usd-02",
+      "sendId": "SYNTHSEND2",
+      "currencyCode": 840,
+      "cashbackType": "UAH",
+      "balance": 10000,
+      "creditLimit": 0,
+      "maskedPan": ["537541******5678"],
+      "type": "black",
+      "iban": "UA000000000000000000000000002"
+    },
+    {
+      "id": "acct-big-01",
+      "sendId": "SYNTHSEND3",
+      "currencyCode": 980,
+      "cashbackType": "UAH",
+      "balance": 5000,
+      "creditLimit": 0,
+      "maskedPan": ["537541******9012"],
+      "type": "white",
+      "iban": "UA000000000000000000000000003"
+    }
+  ],
+  "jars": [
+    {
+      "id": "jar-01",
+      "sendId": "jar/SYNTHJAR1",
+      "title": "Запас",
+      "description": "",
+      "currencyCode": 980,
+      "balance": 250000,
+      "goal": 10000000
+    }
+  ]
+}

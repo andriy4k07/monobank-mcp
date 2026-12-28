@@ -1,0 +1,464 @@
+"""Тесты 8 інструментів через публічний MCPServer.call_tool на фікстурах.
+
+Мережі немає (MONOBANK_FIXTURES_DIR), часу теж справжнього немає: now/sleep
+ін'єктовані (conftest.FakeClock). Суми нижче пораховані вручну від фікстур
+(див. tests/make_fixtures.py): курс USD = 41.5.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from monobank_mcp.cache import CacheStore
+from monobank_mcp.server import create_server
+from monobank_mcp.tools.common import rate_lookup
+
+from conftest import (
+    DAY, NOW, FakeClock, FIXTURES_DIR, call_tool, make_client, make_config,
+)
+
+EXPECTED_TOOLS = {
+    "get_client_info",
+    "get_statement",
+    "crawl_transactions",
+    "get_currency_rates",
+    "read_cache",
+    "export_cache",
+    "analyze_spending",
+    "cache_status",
+}
+
+
+def build(tmp_path, *, page_limit=500):
+    cfg = make_config(tmp_path, page_limit=page_limit)
+    clock = FakeClock()
+    client = make_client(cfg, clock)
+    return create_server(cfg, client=client)
+
+
+async def seed(tmp_path, *, page_limit=500, accounts="acct-uah-01,acct-usd-02"):
+    """Сервер з заповненим кешем (crawl) і курсами."""
+    server = build(tmp_path, page_limit=page_limit)
+    rates = await call_tool(server, "get_currency_rates")
+    assert rates["rates"][0]["pair"] == "USD/UAH"
+    crawl = await call_tool(server, "crawl_transactions", {"accounts": accounts})
+    return server, crawl
+
+
+# ----------------------------------------------------------------- реєстрація
+
+
+async def test_all_eight_tools_registered(tmp_path):
+    server = build(tmp_path)
+    tools = await server.list_tools()
+    assert {t.name for t in tools} == EXPECTED_TOOLS
+    for tool in tools:
+        assert tool.title, tool.name
+        assert tool.description, tool.name
+        assert tool.annotations.read_only_hint is True
+
+
+# ------------------------------------------------------------ get_client_info
+
+
+async def test_client_info_masks_pii_by_default(tmp_path):
+    server = build(tmp_path)
+    data = await call_tool(server, "get_client_info")
+    assert data["name"] == "Т. Т."
+    account = data["accounts"][0]
+    assert account["iban"].startswith("UA") and set(account["iban"][2:]) == {"*"}
+    assert account["balanceMinor"] == 123456
+    assert account["balance"] == 1234.56
+    assert account["creditLimit"] == 20000.0
+    assert account["currencySymbol"] == "₴"
+    assert data["jars"][0]["title"] == "Запас"
+    # Технічні поля та ПДн не повинні потрапляти у відповідь
+    # (крім службових приміток amountNote/privacyNote).
+    dumped = json.dumps(
+        {k: v for k, v in data.items() if k not in ("amountNote", "privacyNote")},
+        ensure_ascii=False,
+    )
+    assert "webHookUrl" not in dumped
+    assert "permissions" not in dumped
+    assert "clientId" not in dumped
+    assert "Тестовий" not in dumped
+    assert "SYNTHSEND" not in dumped
+
+
+async def test_client_info_mask_off(tmp_path):
+    server = build(tmp_path)
+    data = await call_tool(server, "get_client_info", {"mask_pii": False})
+    assert data["name"] == "Тестовий Тест"
+    assert data["accounts"][0]["iban"] == "UA000000000000000000000000001"
+
+
+# ------------------------------------------------------------ get_statement
+
+
+async def test_statement_window_ok(tmp_path):
+    server = build(tmp_path)
+    data = await call_tool(
+        server,
+        "get_statement",
+        {"account": "acct-uah-01", "from_date": str(NOW - 25 * DAY), "to_date": str(NOW)},
+    )
+    assert data["count"] == 30
+    assert data["possiblyTruncated"] is False
+    assert data["olderRangeEnd"] is None
+    salary = next(i for i in data["items"] if i["id"] == "tx-001")
+    # Копійки -> одиниці: 5000000 коп. = 50000.00 грн.
+    assert salary["amountMinor"] == 5000000
+    assert salary["amount"] == 50000.0
+    assert salary["amountUah"] == 50000.0
+    assert salary["amountUnit"] == "UAH"
+
+
+async def test_statement_rejects_over_31_days(tmp_path):
+    server = build(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server,
+            "get_statement",
+            {"account": "acct-uah-01", "from_date": "2025-11-01", "to_date": str(NOW)},
+        )
+    assert "31" in str(excinfo.value)
+
+
+async def test_statement_rejects_future(tmp_path):
+    server = build(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(
+            server,
+            "get_statement",
+            {"account": "acct-uah-01", "from_date": "2025-12-19", "to_date": "2025-12-20"},
+        )
+    assert "майбутнь" in str(excinfo.value)
+
+
+async def test_statement_rejects_bad_dates(tmp_path):
+    server = build(tmp_path)
+    with pytest.raises(ToolError):
+        await call_tool(
+            server,
+            "get_statement",
+            {"account": "acct-uah-01", "from_date": "вчора", "to_date": str(NOW)},
+        )
+    with pytest.raises(ToolError):
+        await call_tool(
+            server,
+            "get_statement",
+            {"account": "acct-uah-01", "from_date": str(NOW), "to_date": str(NOW - 10)},
+        )
+
+
+# --------------------------------------------------------- get_currency_rates
+
+
+async def test_currency_rates_official_shape_and_cached(tmp_path):
+    """Офіційна форма CurrencyInfo: коди + alpha, pair, date unix+ISO Kyiv."""
+    cfg = make_config(tmp_path)
+    server = create_server(cfg, client=make_client(cfg, FakeClock()))
+    data = await call_tool(server, "get_currency_rates")
+    usd = next(r for r in data["rates"] if r["currencyCodeA"] == 840)
+    assert usd == {
+        "currencyCodeA": 840,
+        "currencyCodeB": 980,
+        "currencyA": "USD",
+        "currencyB": "UAH",
+        "pair": "USD/UAH",
+        "date": 1766000000,
+        # 1766000000 = 2025-12-17T19:33:20Z = 21:33:20 за EET (UTC+2, зима)
+        "dateIso": "2025-12-17T21:33:20+02:00",
+        "rateBuy": 41.3,
+        "rateSell": 41.7,
+    }
+    # GBP-пару monobank віддає лише через rateCross — buy/sell лишаються None.
+    gbp = next(r for r in data["rates"] if r["currencyCodeA"] == 826)
+    assert gbp["rateCross"] == 52.1 and gbp["rateBuy"] is None
+    assert gbp["pair"] == "GBP/UAH"
+    # Невідомий код: alpha-мітки немає, залишаються лише числа.
+    unknown = next(r for r in data["rates"] if r["currencyCodeA"] == 986)
+    assert unknown["currencyA"] is None and unknown["pair"] == "986/UAH"
+    assert data["ignoredEntries"] == 0
+    snapshot = os.path.join(cfg.cache_dir, "currency-snapshot.json")
+    assert os.path.isfile(snapshot)
+
+
+# Приватівський формат (ПриватБанк API), помилково вважався monobank-ним.
+PRIVAT_STYLE_ROWS = [
+    {
+        "cCode": 840,
+        "cName": "Долар США",
+        "cBuy": 41.3,
+        "cSell": 41.7,
+        "cRate": 41.5,
+        "rateDate": 1766000000,
+    },
+    {
+        "cCode": 978,
+        "cName": "Євро",
+        "cBuy": 48.0,
+        "cSell": 48.4,
+        "cRate": 48.2,
+        "rateDate": 1766000000,
+    },
+]
+
+
+async def test_privat_shape_rejected_official_usd_pair_converts(tmp_path):
+    """Регресія (bug: monobank парсився як ПриватБанк).
+
+    1) На офіційному знімку read_cache конвертує USD/UAH через rateBuy/rateSell.
+    2) Записи приватівської форми (cCode/cBuy/cSell/cRate/rateDate) парсер
+       ігнорує повністю: жодних рядків-«тихих null», жодного курсу в lookup,
+       а конвертація дає None/skip, а не 0 чи хибне значення.
+    """
+    # 1) Офіційний знімок -> read_cache рахує amountUah для USD-пар.
+    server, _ = await seed(tmp_path)
+    rows = await call_tool(server, "read_cache", {"accounts": "acct-usd-02"})
+    steam = next(r for r in rows["rows"] if r["id"] == "usd-002")
+    # -50.00 USD * середнє(41.3, 41.7) = -2075.00 грн.
+    assert steam["amountUah"] == -2075.0
+
+    # 2) Той самий кеш, але курси — приватівської форми.
+    privat_fixtures = tmp_path / "privat-fixtures"
+    shutil.copytree(FIXTURES_DIR, privat_fixtures)
+    with open(
+        os.path.join(str(privat_fixtures), "currency.json"), "w", encoding="utf-8"
+    ) as f:
+        json.dump(PRIVAT_STYLE_ROWS, f, ensure_ascii=False)
+    cfg = make_config(tmp_path)
+    cfg.fixtures_dir = str(privat_fixtures)
+    server2 = create_server(cfg, client=make_client(cfg, FakeClock()))
+    data = await call_tool(server2, "get_currency_rates")
+    assert data["rates"] == []  # без тихих null-рядків
+    assert data["ignoredEntries"] == 2
+    # Кешований знімок перезаписано порожнім: курс до USD розв'язується в None.
+    snapshot = CacheStore(cfg.cache_dir).load_currency_rates()
+    assert rate_lookup(snapshot) == {980: 1.0}
+    usd_rows = await call_tool(server2, "read_cache", {"accounts": "acct-usd-02"})
+    assert all(r["amountUah"] is None for r in usd_rows["rows"])
+    ana = await call_tool(server2, "analyze_spending")
+    assert ana["transactionsSkippedNoRate"] == 4  # усі 4 записи USD-рахунку
+
+
+# ------------------------------------------------------------ crawl + cache
+
+
+async def test_crawl_all_and_read_cache(tmp_path):
+    server, crawl = await seed(tmp_path)
+    by_account = {a["account"]: a for a in crawl["accounts"]}
+    assert by_account["acct-uah-01"]["count"] == 30
+    assert by_account["acct-usd-02"]["count"] == 4
+    assert by_account["acct-uah-01"]["stopReason"] == "reached_history_start"
+
+    rows = await call_tool(
+        server, "read_cache", {"direction": "expense", "mcc": "5411"}
+    )
+    assert rows["totalMatched"] == 1
+    grocery = rows["rows"][0]
+    assert grocery["description"] == "Магазин Приклад"
+    assert grocery["amount"] == -2500.0
+    assert grocery["amountMinor"] == -250000
+    assert grocery["category"] == "Продуктові магазини, супермаркети"
+
+    income = await call_tool(server, "read_cache", {"direction": "income"})
+    # Зарплата UAH + 2 надходження USD.
+    assert income["totalMatched"] == 3
+    assert income["rows"][0]["id"] == "tx-001"  # sort=time: найновіший
+
+    limited = await call_tool(server, "read_cache", {"limit": 2})
+    assert limited["count"] == 2 and limited["totalMatched"] == 34
+
+    by_amount = await call_tool(
+        server, "read_cache", {"direction": "expense", "sort": "amount"}
+    )
+    assert by_amount["rows"][0]["description"] == "Магазин Приклад"
+
+    multi_mcc = await call_tool(server, "read_cache", {"mcc": "5411,5812"})
+    assert multi_mcc["totalMatched"] == 2
+
+    usd_rows = await call_tool(server, "read_cache", {"accounts": "acct-usd-02"})
+    steam = next(r for r in usd_rows["rows"] if r["id"] == "usd-002")
+    # -50.00 USD * 41.5 = -2075.00 грн.
+    assert steam["amount"] == -50.0
+    assert steam["amountUah"] == -2075.0
+
+    with pytest.raises(ToolError):
+        await call_tool(server, "read_cache", {"accounts": "acct-немає"})
+
+
+async def test_crawl_big_window_page_limit(tmp_path):
+    """Вікно рівно page_limit -> 7-денні підвікна та possiblyTruncated."""
+    server, crawl = await seed(
+        tmp_path, page_limit=10, accounts="acct-big-01"
+    )
+    result = crawl["accounts"][0]
+    assert result["count"] == 10
+    assert result["possiblyTruncated"] is True
+    assert crawl["pageLimit"] == 10
+
+
+async def test_crawl_unknown_account_rejected(tmp_path):
+    server = build(tmp_path)
+    with pytest.raises(ToolError) as excinfo:
+        await call_tool(server, "crawl_transactions", {"accounts": "acct-нет"})
+    assert "acct-нет" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------- export_cache
+
+
+async def test_export_json_csv_and_traversal(tmp_path):
+    server, _ = await seed(tmp_path)
+
+    exported = await call_tool(server, "export_cache", {"format": "json"})
+    assert exported["rows"] == 34
+    assert os.path.isfile(exported["path"])
+    cfg_export_dir = os.path.realpath(str(tmp_path / "exports"))
+    assert exported["path"].startswith(cfg_export_dir)
+    with open(exported["path"], encoding="utf-8") as f:
+        payload = json.load(f)
+    assert len(payload) == 34
+
+    csv_out = await call_tool(
+        server, "export_cache", {"format": "csv", "path": "vitraty.csv"}
+    )
+    assert csv_out["rows"] == 34
+    with open(csv_out["path"], encoding="utf-8-sig") as f:
+        header = f.readline().strip()
+    assert header.startswith("id,account,time")
+
+    for bad_path in ("../evil.json", "sub/dir/x.json", "/tmp/evil.json", ".."):
+        with pytest.raises(ToolError):
+            await call_tool(
+                server, "export_cache", {"format": "json", "path": bad_path}
+            )
+    with pytest.raises(ToolError):
+        await call_tool(
+            server, "export_cache", {"format": "json", "path": "wrong.csv"}
+        )
+
+
+async def test_export_path_allowlist_blocks_traversal_and_absolute(tmp_path):
+    """Allowlist export_cache: ../, абсолютні, Windows-style та control-шляхи — відхилені.
+
+    Жоден відхилений path не повинен створити файл поза export_dir (і взагалі
+    поза межами дозволених імен), а дозволене simple-name — записатися.
+    """
+    server, _ = await seed(tmp_path)
+    export_dir = os.path.realpath(str(tmp_path / "exports"))
+
+    evil_paths = [
+        "../evil.json",                 # вихід на рівень вгору
+        "../../evil.json",              # глибший вихід
+        "a/../b/evil.json",             # прихований вихід усередині шляху
+        "/etc/passwd.json",             # абсолютний POSIX
+        "/tmp/evil.json",               # абсолютний POSIX
+        "..\\evil.json",                # Windows-трaversал
+        "C:\\evil.json",                # абсолютний Windows зі диском
+        "\\\\server\\share\\x.json",    # UNC
+        "dir/",                         # каталог замість імені
+        "..",                           # сам вихід
+        "x\ny.json",                    # newline у імені
+        "nul\x00.json",                 # NUL
+        "a:b.json",                     # роздільник диска/ потоку Windows
+    ]
+    for bad in evil_paths:
+        with pytest.raises(ToolError, match="path"):
+            await call_tool(server, "export_cache", {"format": "json", "path": bad})
+
+    # Після всіх спроб поза export_dir нічого не з'явилося.
+    outside = [
+        p for p in ("/tmp/evil.json", "/etc/passwd.json",
+                    os.path.join(str(tmp_path), "evil.json"))
+        if os.path.exists(p)
+    ]
+    assert outside == []
+
+    # Дозволене просте ім'я пишається всередині export_dir.
+    ok = await call_tool(
+        server, "export_cache", {"format": "json", "path": "ok_report.json"}
+    )
+    assert os.path.isfile(ok["path"])
+    assert os.path.realpath(ok["path"]).startswith(export_dir + os.sep)
+
+
+# ----------------------------------------------------------- analyze_spending
+
+
+async def test_analyze_totals_hand_computed(tmp_path):
+    server, _ = await seed(tmp_path)
+    data = await call_tool(server, "analyze_spending", {"group_by": "category", "top": 5})
+    totals = data["totals"]
+    # Вручну (див. make_fixtures): in = 50000 + 125*41.5; out = -7350 - 60*41.5.
+    assert totals["totalIn"] == 55187.5
+    assert totals["totalOut"] == -9840.0
+    assert totals["net"] == 45347.5
+    top = data["top"]
+    assert top[0] == {
+        "group": "Перекази грошей, онлайн-банкінг",
+        "count": 24,
+        "sum": -3000.0,
+    }
+    assert top[1]["group"] == "Продуктові магазини, супермаркети"
+    assert top[1]["sum"] == -2500.0
+
+    day = await call_tool(
+        server,
+        "analyze_spending",
+        {"group_by": "day", "since": str(NOW - 2 * DAY), "until": str(NOW)},
+    )
+    # День NOW-1d: Магазин Приклад (-2500) + Кафе Приклад (-150).
+    day_1 = day["top"][0]
+    assert day_1["sum"] == -2650.0
+    assert day_1["count"] == 2
+
+    usd = await call_tool(server, "analyze_spending", {"currency": 840})
+    # -7350 грн / 41.5 - 60 USD ≈ -237.11.
+    assert usd["totals"]["totalOut"] == pytest.approx(-237.11, abs=0.5)
+
+    with pytest.raises(ToolError):
+        await call_tool(server, "analyze_spending", {"group_by": "week"})
+    with pytest.raises(ToolError):
+        await call_tool(server, "analyze_spending", {"currency": 398})
+
+
+# ---------------------------------------------------------------- cache_status
+
+
+async def test_cache_status(tmp_path):
+    server, _ = await seed(tmp_path)
+    status = await call_tool(server, "cache_status")
+    assert status["empty"] is False
+    assert status["cacheDir"] == str(tmp_path / "cache")
+    account = status["accounts"]["acct-uah-01"]
+    assert account["count"] == 30
+    assert account["oldest"] < account["newest"]
+    assert account["stale"] is False  # віртуальний 'зараз' = час фікстур
+    assert status["accounts"]["acct-usd-02"]["currencyCode"] == 840
+
+
+async def test_cache_status_empty(tmp_path):
+    server = build(tmp_path)
+    status = await call_tool(server, "cache_status")
+    assert status["empty"] is True
+    assert status["accounts"] == {}
+
+
+# -------------------------------------------------------------------- prompts
+
+
+async def test_prompts_registered(tmp_path):
+    server = build(tmp_path)
+    prompts = await server.list_prompts()
+    names = {p.name for p in prompts}
+    assert {"audit_vitrat", "ohliad_balanu"} <= names
+    messages = await server.get_prompt("audit_vitrat", {"month": "2025-12"})
+    text = messages.messages[0].content.text
+    assert "crawl_transactions" in text and "analyze_spending" in text

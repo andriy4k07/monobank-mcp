@@ -1,0 +1,56 @@
+[
+ {
+  "account": "acct-uah-01",
+  "balance": 123456,
+  "oldest": {
+   "id": "tx-034",
+   "time": 1763321600,
+   "description": "Переказ: Іван П.",
+   "mcc": 4829,
+   "originalMcc": 4829,
+   "amount": -24000,
+   "operationAmount": -24000,
+   "currencyCode": 980,
+   "commissionRate": 0,
+   "cashbackAmount": 0,
+   "balance": 123456,
+   "hold": false
+  }
+ },
+ {
+  "account": "acct-usd-02",
+  "balance": 10000,
+  "oldest": {
+   "id": "usd-004",
+   "time": 1764272000,
+   "description": "Повернення: Steam",
+   "mcc": 5734,
+   "originalMcc": 5734,
+   "amount": 2500,
+   "operationAmount": 2500,
+   "currencyCode": 840,
+   "commissionRate": 0,
+   "cashbackAmount": 0,
+   "balance": 6500,
+   "hold": false
+  }
+ },
+ {
+  "account": "acct-big-01",
+  "balance": 5000,
+  "oldest": {
+   "id": "big-010",
+   "time": 1764963200,
+   "description": "Тест великого вікна",
+   "mcc": 5411,
+   "originalMcc": 5411,
+   "amount": -11110,
+   "operationAmount": -11110,
+   "currencyCode": 980,
+   "commissionRate": 0,
+   "cashbackAmount": 0,
+   "balance": 123456,
+   "hold": false
+  }
+ }
+]
