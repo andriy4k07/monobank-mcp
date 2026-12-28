@@ -201,6 +201,24 @@ def test_v2_upgrade_keeps_synced_history(tmp_path):
     assert store.synced_to("a") == NOW and store.coverage("a") == [(10, 20)]
 
 
+async def test_nbu_rates_cover_account_currencies_and_skip_unknown(tmp_path, monkeypatch):
+    """T-04: крім USD/EUR — валюта рахунку; код без alpha-мітки пропускається."""
+    cfg = make_config(tmp_path)
+    client, store = make_client(cfg), CacheStore(cfg.cache_dir)
+    for account, currency in (("uah", 980), ("pln", 985), ("gbp", 826), ("odd", 999)):
+        store.set_account(account, currency=currency)
+        store.add_records(account, [tx(account, NOW - DAY)])
+    asked = []
+
+    async def rates(alpha, start, end):
+        asked.append(alpha)
+        return []
+
+    monkeypatch.setattr(client, "get_nbu_rates", rates)
+    assert await refresh_nbu_rates(client, store) == "ok"
+    assert asked == ["GBP", "USD", "EUR", "PLN"]  # злотий — 985 за ISO 4217
+
+
 async def test_nbu_rates_are_fetched_once_and_failure_is_harmless(tmp_path):
     requests, status = [], [503]
 

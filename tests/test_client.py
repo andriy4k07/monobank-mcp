@@ -355,3 +355,16 @@ async def test_successful_429_recovery_leaves_no_cooldown(tmp_path):
     assert await client.get_currency_rates() == []
     assert rate_limit_cooldown_remaining(clock.now()) == 0.0
     await client.aclose()
+
+
+@pytest.mark.parametrize("item", ['{"id": "a"}', '{"id": "a", "time": "x"}', "7"])
+async def test_fixture_with_broken_record_is_safeerror(tmp_path, item):
+    """F10: запис без time валив fixture-режим сирим KeyError/TypeError."""
+    (tmp_path / "statement-acct-1-2.json").write_text(f"[{item}]", encoding="utf-8")
+    cfg = make_config(tmp_path)
+    cfg.fixtures_dir = str(tmp_path)
+    client = make_client(cfg)
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_statement("acct", 1, 2)
+    assert excinfo.value.code == "FIXTURE_INVALID"
+    await client.aclose()

@@ -141,11 +141,15 @@ async def test_counterparties(store, server):
     put(store, "usd", NOW, -10, "Олена К.", 4829)
     put(store, "fop", NOW, 700, "Оплата", 5411, counterName="ТОВ Приклад")
     put(store, "card", NOW, -999, "Магазин")           # не переказ
+    put(store, "card", NOW, -888, "Кава", counterName="Кав'ярня")  # покупка (F7)
+    put(store, "fop", NOW, -50, "Рахунок 7", counterName="Постачальник",
+        counterIban="UA00SUPPLIER")                    # оплата за реквізитами
     put(store, "card", NOW - 9 * DAY, -50, mcc=4829)   # між своїми
     put(store, "fop", NOW - 9 * DAY, 50, mcc=4829)
     data = await call_tool(server, "analyze_counterparties")
     assert [(p["name"], p["sent"], p["received"]) for p in data["top"]] == [
         ("ТОВ Приклад", 0, 700), ("Олена К.", 400, 0), ("Іван П.", 100, 30),
+        ("Постачальник", 50, 0),
     ]
     assert data["top"][2]["net"] == -70
     data = await call_tool(server, "analyze_counterparties", {"query": "іван"})
@@ -479,6 +483,15 @@ async def test_garbage_mcc_does_not_break_analytics(store, server):
     assert data["totals"]["totalIn"] == 1500
     data = await call_tool(server, "get_financial_summary")
     assert (data["income"], data["refunds"]) == (1500, 0)
+
+
+async def test_savings_rate_is_capped_when_refunds_exceed_expenses(store, server):
+    """F14: повернення за торішню покупку давало «частку заощаджень» 140%."""
+    put(store, "card", NOW, 1000, "Від: Іван П.", mcc=4829)
+    put(store, "card", NOW, 500, "Скасування. Rozetka", mcc=5732)
+    put(store, "card", NOW, -100, "Кава")
+    data = await call_tool(server, "get_financial_summary")
+    assert (data["net"], data["savingsRatePercent"]) == (1400, 100)
 
 
 async def test_summary_separates_refunds_from_income(store, server):

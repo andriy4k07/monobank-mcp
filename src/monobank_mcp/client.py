@@ -426,7 +426,12 @@ class MonobankClient:
             ) from None
         if match and isinstance(data, list):
             from_ts, to_ts = int(match.group(2)), int(match.group(3))
-            data = [i for i in data if from_ts <= i["time"] <= to_ts]
+            try:
+                data = [i for i in data if from_ts <= i["time"] <= to_ts]
+            except (KeyError, TypeError):
+                raise SafeError(
+                    "FIXTURE_INVALID", "Фікстура %s: запис без коректного time." % name
+                ) from None
         return data
 
     # ------------------------------------------------------------- endpoints

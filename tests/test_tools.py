@@ -160,6 +160,17 @@ async def test_statement_window_ok(tmp_path):
     assert salary["amountUnit"] == "UAH"
 
 
+async def test_statement_full_page_is_flagged(tmp_path):
+    """T-03: повна сторінка — possiblyTruncated і межа для продовження."""
+    server = build(tmp_path, page_limit=24)
+    data = await call_tool(server, "get_statement", {
+        "account": "acct-uah-01",
+        "from_date": str(NOW - 25 * DAY - 3600), "to_date": str(NOW),
+    })
+    assert data["count"] == 24 and data["possiblyTruncated"] is True
+    assert data["olderRangeEnd"] == min(i["time"] for i in data["items"])
+
+
 async def test_statement_foreign_account_not_found_without_statement_call(
     tmp_path, monkeypatch
 ):

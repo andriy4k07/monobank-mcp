@@ -239,7 +239,7 @@ class CacheStore:
             for start, end in confirmed:
                 holds = db.execute(
                     "SELECT id FROM transactions "
-                    "WHERE account = ? AND hold AND time > ? AND time < ?",
+                    "WHERE account = ? AND hold AND time >= ? AND time < ?",
                     (account, start, end),
                 ).fetchall()
                 db.executemany(
