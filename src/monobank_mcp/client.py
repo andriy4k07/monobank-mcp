@@ -3,6 +3,9 @@
 Особливості:
 - спільний token bucket: не більше одного запиту на MONOBANK_REQUEST_INTERVAL
   секунд (API відповідає 429 при сплесках частіше ~2-3 запитів/с);
+- липкі 429: після STICKY_429_TRIP_COUNT поспіль 429 крок bucket подвоюється
+  (кап 10 с), а фінальний RATE_LIMITED вмикає глобальний cooldown 300 с для
+  усіх запитів процесу;
 - експоненційний backoff із джиттером на 429/5xx з урахуванням Retry-After,
   максимум MAX_ATTEMPTS спроб;
 - SafeError ніколи не відлунює тіло відповіді сервера і не містить токена;
@@ -39,11 +42,46 @@ _STATEMENT_RE = re.compile(
 )
 
 # Дозволені шляхи: фіксований origin, фіксований GET, явний allowlist.
+# _NOTE_: ендпоінт /personal/transactions/cursor СВІДМО виключений: у
+# публічній OpenAPI його немає, живий виклик (2026-12) дає 404. Коду з ним
+# більше не існує — якщо хось «поверне cursor» і почне ковтати 404 як INFO
+# «cursor unavailable», це регресія: поза allowlist шлях блокується READ_ONLY,
+# а справжній 404 логується з контекстом вікна (див. _request_context).
 _ALLOWED_EXACT = frozenset({"/personal/client-info", "/bank/currency"})
 
 # Публічні GET за офіційною специфікацією: X-Token на них НЕ надсилається
 # (і токен не обов'язковий) — банківські курси доступні без авторизації.
 _PUBLIC_PATHS = frozenset({"/bank/currency"})
+
+# Липкі 429 (емпірика live-краулів: після ~півсотні запитів 429 стають
+# серійними). Після стількох поспіль 429 клієнт подвоює між-запитовий
+# інтервал; стеля подвоєнь — ADAPTIVE_INTERVAL_CAP секунд.
+STICKY_429_TRIP_COUNT = 2
+ADAPTIVE_INTERVAL_CAP = 10.0
+# Після системної 429 (фінальний RATE_LIMITED) усі клієнти процесу мовчать
+# ще RATE_LIMIT_COOLDOWN_SECONDS — «добити» квоту повторним стартом через
+# 10 хвилин live-прогон підтвердив липкість ліміту.
+RATE_LIMIT_COOLDOWN_SECONDS = 300.0
+_rate_limit_cooldown_until = 0.0  # unix-час, ін'єктований now() клієнта
+
+
+def rate_limit_cooldown_remaining(now_ts: float) -> float:
+    """Секунди, що лишилися до зняття глобального cooldown після 429."""
+    return max(0.0, _rate_limit_cooldown_until - now_ts)
+
+
+def arm_rate_limit_cooldown(now_ts: float) -> None:
+    """Подовжує глобальне «мовчання» після системної 429 (кап 300 с)."""
+    global _rate_limit_cooldown_until
+    _rate_limit_cooldown_until = max(
+        _rate_limit_cooldown_until, now_ts + RATE_LIMIT_COOLDOWN_SECONDS
+    )
+
+
+def reset_rate_limit_cooldown() -> None:
+    """Знімає cooldown (тести стартують з чистого стану)."""
+    global _rate_limit_cooldown_until
+    _rate_limit_cooldown_until = 0.0
 
 
 class SafeError(Exception):
@@ -59,6 +97,31 @@ class SafeError(Exception):
         self.message = message
 
 
+def mask_account(account: str) -> str:
+    """Маскований ідентифікатор рахунку для логів: префікс + зірочки.
+
+    Повний id у логи не пишеться; префіксу достатньо, щоб відрізнити
+    рахунки одне від одного, і це не ПДн.
+    """
+    return (account or "?")[:4] + "***"
+
+
+def _request_context(path: str) -> str:
+    """Контекст для рядків збоїв: masked account + вікно (або ендпоінт).
+
+    Знахідка wave1 (§9.4): без dateFrom/dateTo/attempt/status уряд втрачених
+    вікнов не відновлюється зовсім — кожен рядок про 4xx/429/мережу несе все
+    разом (і ніколи — токена чи тіла відповіді).
+    """
+    match = _STATEMENT_RE.match(path)
+    if match:
+        account, from_ts, to_ts = match.groups()
+        return "account=%s dateFrom=%s dateTo=%s" % (
+            mask_account(account), from_ts, to_ts,
+        )
+    return "endpoint=%s" % path
+
+
 class _TokenBucket:
     """Роздільник запитів: між двома вихідними запитами >= interval секунд."""
 
@@ -68,6 +131,20 @@ class _TokenBucket:
         self._sleep = sleep
         self._lock = asyncio.Lock()
         self._next_allowed = 0.0
+
+    @property
+    def current_interval(self) -> float:
+        return self._interval
+
+    def increase_interval(self, cap: float, factor: float = 2.0) -> None:
+        """Адаптивний темп після липких 429: подвоює крок, але не вище за cap.
+
+        Істотно інтервал лише зростає (зменшувати безпечно неможливо: свіжі
+        429 прийдуть швидше за успіх); нульовий крок рахується як 1 с, тобто
+        перше подвоєння робить його 2 с.
+        """
+        base = self._interval if self._interval > 0 else 1.0
+        self._interval = max(self._interval, min(cap, base * factor))
 
     async def acquire(self) -> None:
         async with self._lock:
@@ -104,6 +181,8 @@ class MonobankClient:
         self._now = now if now is not None else time.time
         self._rng = rng if rng is not None else random.Random()
         self._bucket = _TokenBucket(config.request_interval, self._now, self._sleep)
+        # Лічильник поспіль 429 для адаптивного темпу (липові 429).
+        self._rate_limit_run = 0
         # id рахунку/банки -> запис з останнього client-info цього процесу.
         self.known_accounts: dict[str, dict] = {}
         self._http: httpx.AsyncClient | None = None
@@ -123,6 +202,11 @@ class MonobankClient:
     def now(self) -> float:
         """Поточний час у unix-секундах (ін'єктований у тестах)."""
         return self._now()
+
+    @property
+    def effective_request_interval(self) -> float:
+        """Фактичний крок token bucket (може бути підвищений липкими 429)."""
+        return self._bucket.current_interval
 
     # ------------------------------------------------------------- transport
 
@@ -159,14 +243,27 @@ class MonobankClient:
                 "(або MONOBANK_API_KEY_FILE).",
             )
         assert self._http is not None
+        # Глобальне мовчання після системної 429: наступний запит будь-якого
+        # клієнта процесу чекає, доки «штрафний» час мине (детерміновано
+        # через ін'єктовані now/sleep).
+        cooldown = rate_limit_cooldown_remaining(self._now())
+        if cooldown > 0:
+            logger.warning(
+                "global 429 cooldown: waiting %.1f s before next request", cooldown
+            )
+            await self._sleep(cooldown)
         headers = {} if public else {"X-" "Token": token}
+        ctx = _request_context(path)
         for attempt in range(self.MAX_ATTEMPTS):
             await self._bucket.acquire()
             try:
                 response = await self._http.get(path, headers=headers)
             except httpx.HTTPError as exc:
                 # Деталі мережевої помилки (URL, підрядники) не повторюємо.
-                logger.warning("network error: %s", type(exc).__name__)
+                logger.warning(
+                    "network error %s: %s attempt=%d/%d",
+                    type(exc).__name__, ctx, attempt + 1, self.MAX_ATTEMPTS,
+                )
                 if attempt == self.MAX_ATTEMPTS - 1:
                     raise SafeError(
                         "NETWORK_ERROR",
@@ -176,15 +273,25 @@ class MonobankClient:
                 await self._backoff(attempt, None)
                 continue
             status = response.status_code
+            if status != 429:
+                self._rate_limit_run = 0  # серія 429 перервана
             if status == 200:
                 try:
                     return response.json()
                 except (ValueError, UnicodeDecodeError):
+                    logger.warning(
+                        "HTTP 200 invalid JSON: %s attempt=%d/%d",
+                        ctx, attempt + 1, self.MAX_ATTEMPTS,
+                    )
                     raise SafeError(
                         "BANK_RESPONSE",
                         "monobank повернув некоректний JSON.",
                     ) from None
             if status in (401, 403):
+                logger.warning(
+                    "HTTP %d token rejected: %s attempt=%d/%d",
+                    status, ctx, attempt + 1, self.MAX_ATTEMPTS,
+                )
                 raise SafeError(
                     "TOKEN_REJECTED",
                     "monobank відхилив токен (HTTP %d). Перевірте його в "
@@ -193,18 +300,50 @@ class MonobankClient:
             if status == 400:
                 # Типова причина — період витягу >31 доба або некоректні
                 # межі. Тіло відповіді навмисно не відлунюється.
+                logger.warning(
+                    "HTTP 400 rejected: %s attempt=%d/%d",
+                    ctx, attempt + 1, self.MAX_ATTEMPTS,
+                )
                 raise SafeError(
                     "BANK_REJECTED_REQUEST",
                     "monobank відхилив запит (HTTP 400). Перевірте період: "
                     "витяг не довший за 31 добу, 'to' не в майбутньому.",
                 )
             if status == 404:
+                logger.warning(
+                    "HTTP 404: %s attempt=%d/%d",
+                    ctx, attempt + 1, self.MAX_ATTEMPTS,
+                )
                 raise SafeError(
                     "NOT_FOUND",
                     "monobank відповів 404: невідомий рахунок або ендпоінт.",
                 )
             if status == 429 or status >= 500:
+                logger.warning(
+                    "HTTP %d: %s attempt=%d/%d",
+                    status, ctx, attempt + 1, self.MAX_ATTEMPTS,
+                )
+                if status == 429:
+                    self._rate_limit_run += 1
+                    if self._rate_limit_run >= STICKY_429_TRIP_COUNT:
+                        # Липкі 429: подвоюємо між-запитовий крок (кап 10 с),
+                        # поки квота не охолоне.
+                        self._rate_limit_run = 0
+                        self._bucket.increase_interval(ADAPTIVE_INTERVAL_CAP)
+                        logger.warning(
+                            "sticky 429: request interval raised to %.1f s",
+                            self._bucket.current_interval,
+                        )
                 if attempt == self.MAX_ATTEMPTS - 1:
+                    if status == 429:
+                        # Системна 429: процес більше не стріляє — решта
+                        # запитів почекатиме глобальний cooldown.
+                        arm_rate_limit_cooldown(self._now())
+                        logger.warning(
+                            "systemic 429 after %d attempts: %s — global "
+                            "cooldown armed for %.0f s",
+                            self.MAX_ATTEMPTS, ctx, RATE_LIMIT_COOLDOWN_SECONDS,
+                        )
                     raise SafeError(
                         "RATE_LIMITED" if status == 429 else "BANK_UNAVAILABLE",
                         "monobank повернув HTTP %d після %d спроб. Спробуйте "
@@ -214,6 +353,10 @@ class MonobankClient:
                     attempt, _retry_after(response), rate_limited=status == 429
                 )
                 continue
+            logger.warning(
+                "HTTP %d unexpected: %s attempt=%d/%d",
+                status, ctx, attempt + 1, self.MAX_ATTEMPTS,
+            )
             raise SafeError(
                 "BANK_ERROR",
                 "monobank повернув HTTP %d. Тіло відповіді не логується."

@@ -65,10 +65,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         accounts: Annotated[str, Field(description=(
             "'all' (по замовчуванню) або id рахунків через кому"
         ))] = "all",
-        since: Annotated[str | None, Field(description=(
-            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди"
+        since: Annotated[str | int | None, Field(description=(
+            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди/мілісекунди"
         ))] = None,
-        until: Annotated[str | None, Field(description=(
+        until: Annotated[str | int | None, Field(description=(
             "Кінець періоду (включно)"
         ))] = None,
         direction: Annotated[Literal["all", "income", "expense"], Field(description=(
@@ -140,7 +140,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         description=(
             "Показати стан локального кешу транзакцій: каталог (MONOBANK_CACHE_DIR), "
             "кількість записів на рахунок, час найстарішого/найновішого запису, "
-            "час останнього crawl_transactions, syncedTo (до якого моменту вся "
+            "час останнього crawl_transactions, stopReason ('error:<code>' — "
+            "краул обірвався, рахунок неповний, повтори crawl_transactions) "
+            "та syncedTo (до якого моменту вся "
             "історія завантажена; null — ще не вся) та ознаку "
             "застарівання (старше 24 годин — stale, свіжий день — fresh). "
             "Використовуй перед read_cache/analyze_spending, щоб зрозуміти, чи "

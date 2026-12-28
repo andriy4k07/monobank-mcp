@@ -97,10 +97,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         annotations=_READ_ONLY,
     )
     async def analyze_counterparties(
-        since: Annotated[str | None, Field(description=(
-            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди"
+        since: Annotated[str | int | None, Field(description=(
+            "Початок періоду: YYYY-MM-DD, ISO 8601 або unix-секунди/мілісекунди"
         ))] = None,
-        until: Annotated[str | None, Field(description="Кінець періоду (включно)")] = None,
+        until: Annotated[str | int | None, Field(description="Кінець періоду (включно)")] = None,
         query: Annotated[str | None, Field(description=(
             "Частина імені, щоб знайти конкретну людину чи компанію"
         ))] = None,

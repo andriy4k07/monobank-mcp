@@ -41,21 +41,34 @@ def parse_mcc_filter(value) -> set[int] | None:
         raise ValueError("mcc має бути цілим числом або списком чисел через кому") from None
 
 
+# Unix-час у секундах перестане бути правдоподібним лише десь 5138 року:
+# значення ≥ 10^11 можуть бути тільки мілісекундами.
+_UNIX_MS_THRESHOLD = 10**11
+
+
+def _from_unix(value: int | float) -> int:
+    """Unix timestamp (секунди або мілісекунди) -> цілі секунди."""
+    seconds = int(value)
+    return seconds // 1000 if abs(seconds) >= _UNIX_MS_THRESHOLD else seconds
+
+
 def parse_bound(value, boundary: str, now_ts: int) -> int:
-    """М'яке розбираження межі періоду: unix-секунди або ISO-дата/час.
+    """М'яке розбираження межі періоду: unix-секунди (або мс) або ISO-дата/час.
 
     ISO 'YYYY-MM-DD' — доба за Києвом: для until/to_date її кінець (дата
     'по 31.10' означає включно 31.10), інакше початок. Naive datetime — Київ.
+    Числові значення (int/float або рядок-цифри) — unix time; значення
+    ≥ 10^11 вважається мілісекундами (monobank API віддає час і в мс).
     """
     if value is None:
         raise ValueError(f"{boundary}: значення обов'язкове")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value)
+        return _from_unix(value)
     text = str(value).strip()
     if not text:
         raise ValueError(f"{boundary}: значення обов'язкове")
     if text.lstrip("-").isdigit():
-        return int(text)
+        return _from_unix(int(text))
     normalized = text.replace("Z", "+00:00")
     try:
         if len(text) == 10 and text[4] == "-" and text[7] == "-":

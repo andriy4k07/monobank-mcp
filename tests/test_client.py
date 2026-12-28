@@ -9,7 +9,7 @@ import os
 import httpx
 import pytest
 
-from monobank_mcp.client import MonobankClient, SafeError
+from monobank_mcp.client import MonobankClient, SafeError, rate_limit_cooldown_remaining
 
 from conftest import DAY, NOW, FakeClock, make_client, make_config
 
@@ -167,6 +167,21 @@ async def test_path_allowlist(tmp_path):
     await client.aclose()
 
 
+async def test_cursor_endpoint_stays_dead(tmp_path):
+    """P3-8: cursor-клас викинуто (404 live, немає в OpenAPI). Перевірка, що
+    він не повернеться: методу немає, а шлях блокується READ_ONLY до HTTP —
+    жодного 404, з'їденого як INFO 'cursor unavailable'."""
+    assert not hasattr(MonobankClient, "get_transactions_cursor")
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, calls = handler_for((200, {}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.request("/personal/transactions/cursor")
+    assert excinfo.value.code == "READ_ONLY"
+    assert calls == []  # запит до банку не пішов узагалі
+    await client.aclose()
+
+
 async def test_fixture_mode_no_http(tmp_path):
     """З MONOBANK_FIXTURES_DIR мережі немає — читаються файли."""
     cfg = make_config(tmp_path)  # fixtures=True
@@ -204,4 +219,124 @@ async def test_429_without_retry_after_outlasts_documented_limit(tmp_path):
     assert excinfo.value.code == "RATE_LIMITED"
     # Джиттер у тестах завжди 1.5; у найгіршому випадку він 0.5.
     assert sum(clock.sleeps) / 1.5 * 0.5 > 60
+    await client.aclose()
+
+
+# ------------------------------------------------- липкі 429: темп і cooldown
+
+
+def _caplog_warnings(caplog):
+    import logging
+
+    return caplog.at_level(logging.WARNING, logger="monobank_mcp.client")
+
+
+async def test_failure_logs_carry_window_context(tmp_path, caplog):
+    """Wave1 §9.4: рядок про 400 мусить містити masked account, dateFrom/To,
+    номер спроби та HTTP-статус — інакше вікна невідновні з лога."""
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, _ = handler_for((400, {"error": BODY_SECRET_MARKER}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with _caplog_warnings(caplog):
+        with pytest.raises(SafeError):
+            await client.get_statement("acct-uah-01", 1000, 2000)
+    text = caplog.text
+    assert "account=acct***" in text
+    assert "dateFrom=1000" in text and "dateTo=2000" in text
+    assert "attempt=1/6" in text and "HTTP 400" in text
+    assert TOKEN not in text and BODY_SECRET_MARKER not in text
+    assert "acct-uah-01" not in text  # повний id у логи не пишеться
+    await client.aclose()
+
+
+async def test_429_logs_show_every_attempt_window_and_status(tmp_path, caplog):
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    with _caplog_warnings(caplog):
+        with pytest.raises(SafeError):
+            await client.get_statement("acct-usd-02", 111, 222)
+    text = caplog.text
+    for i in range(1, MonobankClient.MAX_ATTEMPTS + 1):
+        assert f"attempt={i}/{MonobankClient.MAX_ATTEMPTS}" in text
+    assert "account=acct***" in text
+    assert "dateFrom=111" in text and "dateTo=222" in text
+    assert "HTTP 429" in text and "systemic 429" in text
+    assert TOKEN not in text
+    await client.aclose()
+
+
+async def test_sticky_429_doubles_request_interval(tmp_path):
+    """Дві поспіль 429 подвоюють крок bucket; успіх скидає серію."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    handler, _ = handler_for(
+        (429, None, {}), (429, None, {}), (200, [], {}),  # перший крок: x2
+        (429, None, {}), (429, None, {}), (200, [], {}),  # другий крок: x2
+    )
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 2.0
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 4.0
+    await client.aclose()
+
+
+async def test_non_consecutive_429_do_not_raise_interval(tmp_path):
+    """Успіх між 429 перериває серію: подвоєння не було."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {}), (200, [], {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 1.0
+    await client.aclose()
+
+
+async def test_adaptive_interval_respects_cap(tmp_path):
+    """Подвоєння липких 429 зупиняються на стелі 10 с."""
+    cfg = make_config(tmp_path, fixtures=False)
+    cfg.request_interval = 1.0
+    clock = FakeClock()
+    replies = [(429, None, {}), (429, None, {}), (200, [], {})] * 6
+    handler, _ = handler_for(*replies)
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    for _ in range(6):
+        assert await client.get_currency_rates() == []
+    assert client.effective_request_interval == 10.0  # 2,4,8,10 — і стеля
+    await client.aclose()
+
+
+async def test_systemic_429_arms_global_cooldown(tmp_path):
+    """Фінальний RATE_LIMITED змушує наступний запит почекати ~300 с."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler_down, _ = handler_for((429, None, {}))
+    client1 = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler_down))
+    with pytest.raises(SafeError) as excinfo:
+        await client1.get_client_info()
+    assert excinfo.value.code == "RATE_LIMITED"
+    await client1.aclose()
+
+    handler_ok, calls = handler_for((200, {"accounts": []}, {}))
+    client2 = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler_ok))
+    assert await client2.get_client_info() == {"accounts": []}
+    assert len(calls) == 1
+    # Sleep був саме глобальним cooldown'ом (300 с), а не сном у черзі.
+    assert 300.0 in clock.sleeps
+    await client2.aclose()
+
+
+async def test_successful_429_recovery_leaves_no_cooldown(tmp_path):
+    """429, переможений backoff'ом, cooldown не вмикає — лише серії-фінали."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler, _ = handler_for((429, None, {"Retry-After": "1"}), (200, [], {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    assert await client.get_currency_rates() == []
+    assert rate_limit_cooldown_remaining(clock.now()) == 0.0
     await client.aclose()

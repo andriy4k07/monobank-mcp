@@ -175,6 +175,67 @@ async def test_statement_rejects_bad_dates(tmp_path):
         )
 
 
+# -------------------------------------------------- дати: int/мс замість рядка
+
+
+def test_parse_bound_accepts_int_and_milliseconds():
+    """Регресія логу 'rejected arguments [from_date, to_date] ×2': парсер
+    приймає чисті unix-числа, а ≥10^11 — як мілісекунди (monobank віддає і так)."""
+    assert parse_bound(NOW, "since", NOW) == NOW
+    assert parse_bound(str(NOW), "until", NOW) == NOW
+    assert parse_bound(NOW * 1000, "to_date", NOW) == NOW
+    assert parse_bound(str(NOW * 1000), "until", NOW) == NOW
+
+
+async def test_statement_int_and_iso_give_the_same_request(tmp_path):
+    server = build(tmp_path)
+    int_args = {
+        "account": "acct-uah-01",
+        "from_date": NOW - 25 * DAY, "to_date": NOW,
+    }
+    iso_args = {
+        "account": "acct-uah-01",
+        # NOW = 2025-12-17T19:33:20Z (conftest), тож ISO-варіант — той самий мить
+        "from_date": "2025-11-22T19:33:20+00:00",
+        "to_date": "2025-12-17T19:33:20+00:00",
+    }
+    ms_args = {
+        "account": "acct-uah-01",
+        "from_date": (NOW - 25 * DAY) * 1000, "to_date": NOW * 1000,
+    }
+    by_int = await call_tool(server, "get_statement", int_args)
+    assert await call_tool(server, "get_statement", iso_args) == by_int
+    assert await call_tool(server, "get_statement", ms_args) == by_int
+    assert by_int["from"] == NOW - 25 * DAY and by_int["to"] == NOW
+
+
+async def test_analyze_and_crawl_accept_int_dates(tmp_path):
+    server, _ = await seed(tmp_path)
+    by_int = await call_tool(
+        server, "analyze_spending", {"since": NOW - 2 * DAY, "until": NOW}
+    )
+    by_str = await call_tool(
+        server, "analyze_spending", {"since": str(NOW - 2 * DAY), "until": str(NOW)}
+    )
+    assert by_int == by_str
+
+
+async def test_date_params_schema_admits_integers(tmp_path):
+    """Схема MCP не повинна відхиляти чисті int (live-лог ×2 rejected)."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    expected = {
+        "get_statement": ("from_date", "to_date"),
+        "crawl_transactions": ("since", "until"),
+        "analyze_spending": ("since", "until"),
+        "read_cache": ("since", "until"),
+        "analyze_counterparties": ("since", "until"),
+    }
+    for name, params in expected.items():
+        for param in params:
+            schema = json.dumps(tools[name].input_schema["properties"][param])
+            assert "integer" in schema, (name, param, schema)
+
+
 # --------------------------------------------------------- get_currency_rates
 
 
@@ -327,6 +388,28 @@ async def test_crawl_unknown_account_rejected(tmp_path):
     with pytest.raises(ToolError) as excinfo:
         await call_tool(server, "crawl_transactions", {"accounts": "acct-нет"})
     assert "acct-нет" in str(excinfo.value)
+
+
+async def test_crawl_full_wires_full_empty_stop(tmp_path):
+    """full без since зупиняється на стелі MONOBANK_FULL_EMPTY_STOP (wiring
+    cfg -> crawl_account), а не мелє вікна до 2017-го."""
+    cfg = make_config(tmp_path)
+    cfg.full_empty_stop = 3
+    client = make_client(cfg, FakeClock())
+    calls: list[tuple[int, int]] = []
+    original = client.get_statement
+
+    async def counting(account, from_ts, to_ts):
+        calls.append((from_ts, to_ts))
+        return await original(account, from_ts, to_ts)
+
+    client.get_statement = counting
+    data = await call_tool(
+        create_server(cfg, client=client),
+        "crawl_transactions", {"accounts": "acct-uah-01", "full": True},
+    )
+    assert data["accounts"][0]["stopReason"] == "empty_stop"
+    assert len(calls) == 1 + 3  # вікно з 30 записами + стеля з 3 порожніх
 
 
 # ---------------------------------------------------------------- export_cache
@@ -576,3 +659,79 @@ async def test_crawl_error_keeps_other_accounts(tmp_path, code, second):
     assert (fop.get("count") == 1) if second == "ok" else ("SKIPPED" in fop["error"])
     # Валюта збережена, хоча crawl рахунку обірвався.
     assert CacheStore(cfg.cache_dir).account_currency("bad") == 840
+
+
+# ---------------------------------- обірваний акаунт: чекпоінти й чесна meta
+
+
+async def test_mid_account_429_keeps_checkpoints_without_tool_error(tmp_path):
+    """P2-6 (залишок питання (а) HANDOFF): 429 на 2-му вікні акаунта —
+    запис 1-го вікна лишається на диску, результат = {account, error, ...},
+    а виклик інструмента НЕ isError (без UnexpectedToolError від SDK)."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+
+    async def info():
+        client.known_accounts.update(one={"currencyCode": 980})
+        return {"accounts": [{"id": "one", "type": "black"}], "jars": []}
+
+    calls: list[tuple[int, int]] = []
+
+    async def statement(account, from_ts, to_ts):
+        calls.append((from_ts, to_ts))
+        if len(calls) == 2:  # обрив посеред акаунта, друге вікно
+            raise SafeError("RATE_LIMITED", "429 після 6 спроб")
+        return [{"id": f"tx-{len(calls)}", "time": from_ts + 1, "amount": -100}]
+
+    client.get_client_info, client.get_statement = info, statement
+    result = await create_server(cfg, client=client).call_tool(
+        "crawl_transactions", {"since": NOW - 62 * DAY}
+    )
+    assert not result.is_error, result  # SafeError не просочився до SDK-гарда
+    entry = json.loads(result.content[0].text)["accounts"][0]
+    assert entry["account"] == "one" and "RATE_LIMITED" in entry["error"]
+    store = CacheStore(cfg.cache_dir)
+    assert {r["id"] for r in store.load_account("one")} == {"tx-1"}  # чекпоінт 1-го вікна
+
+
+@pytest.mark.parametrize("code", ["NOT_FOUND", "BANK_RESPONSE"])
+async def test_failed_account_marked_error_not_complete(tmp_path, code):
+    """P2-4: загиблий акаунт отримує lastCrawl + stopReason='error:<code>' і
+    partial=True — машинне виправлення асиметрії meta.json із live-логу."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+
+    async def info():
+        client.known_accounts.update(
+            dead={"currencyCode": 980}, alive={"currencyCode": 980}
+        )
+        return {"accounts": [
+            {"id": "dead", "type": "black"}, {"id": "alive", "type": "black"},
+        ]}
+
+    async def statement(account, from_ts, to_ts):
+        if account == "dead":
+            raise SafeError(code, "збій вікна")
+        return [{"id": "ok", "time": from_ts + 1, "amount": 5}]
+
+    client.get_client_info, client.get_statement = info, statement
+    data = await call_tool(
+        create_server(cfg, client=client),
+        "crawl_transactions", {"since": str(NOW - DAY)},
+    )
+    by = {entry["account"]: entry for entry in data["accounts"]}
+    assert by["dead"]["partial"] is True
+    assert code in by["dead"]["error"] and "count" not in by["dead"]
+    assert "partial" not in by["alive"]  # завершений — без прапорця
+
+    stats = CacheStore(cfg.cache_dir).stats()
+    assert stats["dead"]["stopReason"] == f"error:{code}"
+    assert stats["dead"]["lastCrawl"]  # спроба зафіксована…
+    assert stats["dead"]["syncedTo"] is None  # …але «завершений» — ні
+    assert stats["alive"]["stopReason"] == "reached_since"
+    # cache_status (machine-facing) розрізняє «завершений» й «обірваний».
+    status = await call_tool(
+        create_server(cfg, client=make_client(cfg)), "cache_status"
+    )
+    assert status["accounts"]["dead"]["stopReason"] == f"error:{code}"
+    assert status["accounts"]["alive"]["stopReason"] == "reached_since"
