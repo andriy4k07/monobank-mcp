@@ -41,7 +41,7 @@ This is an independent project, not an official monobank product.
 ## How it works
 
 1. `crawl_transactions` walks back through the history in 31-day windows, the maximum the bank allows per request, and saves every window to disk.
-2. The cache remembers which periods the bank has confirmed. The next crawl reads only new data, the last 30 days (pending holds may still change) and any gaps. An interrupted crawl continues where it stopped.
+2. The cache remembers which periods the bank has confirmed. The next crawl reads only new data, the last 30 days (pending holds may still change; if an older hold is still pending, it reads from that hold, up to 90 days back) and any gaps. An interrupted crawl continues where it stopped.
 3. All analytics run on the cache, without requests to the bank.
 
 The bank limits request rates strictly. The server spaces its requests, slows down after HTTP 429 and honours `Retry-After`.

@@ -12,7 +12,8 @@ API дозволяє один виклик /personal/statement максимум 
   лише марнують 429-квоту);
 - інтервали, підтверджені банком і старші за INCREMENTAL_OVERLAP_SECONDS,
   запам'ятовуються (coverage) і вдруге не читаються, крім full: повторний
-  виклик продовжує обірваний crawl і добирає діри;
+  виклик продовжує обірваний crawl і добирає діри; від найстарішого
+  непроведеного холду (до HOLD_RECHECK_SECONDS) історія перечитується;
 - якщо вся історія вже проходилась (synced_to), без `since` читається лише
   нове (ще не в coverage) та відомі діри;
 - checkpoint на диск після кожного вікна — переживає обрив посеред акаунта.
@@ -39,6 +40,9 @@ logger = logging.getLogger(__name__)
 # Перекриття ловить холди, проведені чи скасовані після минулого crawl. 30 діб
 # разом із новою добою вміщаються в одне вікно, тож щоденне оновлення — 1 запит.
 INCREMENTAL_OVERLAP_SECONDS = 30 * 86400
+# Готель чи застава проводяться й пізніше: поки в кеші є холд, історія від нього
+# перечитується попри coverage. Старший холд вважаємо вічним: зайві запити марні.
+HOLD_RECHECK_SECONDS = 90 * 86400
 
 # Бінарне звуження вікна при HTTP 400: найменше під-вікно, 2 доби (з діапазону
 # 1–3 доби) — далі дробити безсенсовно, таке вікно вважається відбитим.
@@ -201,6 +205,9 @@ async def crawl_account(
     else:
         lower, stop_reason = HISTORY_FLOOR_TS, "reached_history_start"
     lower = max(lower, HISTORY_FLOOR_TS)
+    hold = store.oldest_hold(account, now_ts - HOLD_RECHECK_SECONDS)
+    if hold is not None:
+        covered = [(start, min(end, hold - 1)) for start, end in covered if start < hold - 1]
     spans = [(lower, until)] if full else _subtract((lower, until), covered)
 
     total_added = 0

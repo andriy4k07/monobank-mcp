@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
-from monobank_mcp.cache import CacheStore
+from monobank_mcp.cache import CacheStore, is_cancellation
 from monobank_mcp.mcc import mcc_label
 
 DAY = 86400
@@ -48,7 +48,7 @@ def is_refund(record: dict) -> bool:
     """
     if (record.get("amount") or 0) <= 0:
         return False
-    if str(record.get("description") or "").strip().casefold().startswith("скасування"):
+    if is_cancellation(record):
         return True
     mcc = record.get("mcc")
     # Банк дає лише цілі MCC; сміття в полі (рядок, bool, float) — не MCC:
