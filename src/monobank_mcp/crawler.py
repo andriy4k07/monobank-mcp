@@ -92,6 +92,36 @@ def _subtract(
     return rest
 
 
+async def _rejects(client, account: str, frm: int, to: int) -> bool:
+    """Чи банк відповідає HTTP 400 на цей період."""
+    try:
+        await client.get_statement(account, frm, to)
+    except SafeError as exc:
+        if exc.code != "BANK_REJECTED_REQUEST":
+            raise
+        return True
+    return False
+
+
+async def _fetch_above_floor(
+    client, account: str, frm: int, to: int, page_limit: int
+) -> tuple[list[dict], bool, list[tuple[int, int]]]:
+    """Вікно, відбите разом зі своїм найстарішим краєм: банк не віддає нічого до
+    першої операції рахунку. Шукаємо цю межу двійковим пошуком — кілька запитів
+    замість десятків, які коштує дроблення обох половин."""
+    bad, good = frm, to - REJECT_SPLIT_MIN_SECONDS
+    if await _rejects(client, account, good, to):
+        return [], False, [(frm, to)]
+    while good - bad > REJECT_SPLIT_MIN_SECONDS:
+        mid = bad + (good - bad) // 2
+        if await _rejects(client, account, mid, to):
+            bad = mid
+        else:
+            good = mid
+    items, truncated = await _fetch_window(client, account, good, to, page_limit)
+    return items, truncated, [(frm, good)]
+
+
 async def _fetch_window_resilient(
     client, account: str, frm: int, to: int, page_limit: int,
     split_min: int = REJECT_SPLIT_MIN_SECONDS,
@@ -117,6 +147,10 @@ async def _fetch_window_resilient(
             mask_account(account), frm, to,
         )
         return [], False, [(frm, to)]
+    if to - frm > STATEMENT_MAX_PERIOD_SECONDS // 2 and await _rejects(
+        client, account, frm, frm + REJECT_SPLIT_MIN_SECONDS
+    ):
+        return await _fetch_above_floor(client, account, frm, to, page_limit)
     mid = frm + (to - frm) // 2
     newer, newer_trunc, newer_rejected = await _fetch_window_resilient(
         client, account, mid, to, page_limit, split_min
@@ -169,6 +203,7 @@ async def crawl_account(
     total_added = 0
     oldest: int | None = None
     truncated = False
+    any_confirmed = bool(covered)
     rejected_ranges: list[tuple[int, int]] = []
     reached = lower  # докуди дійшли, якщо цикл не обірветься
 
@@ -182,34 +217,16 @@ async def crawl_account(
         )
         while to > span_from:
             frm = max(to - STATEMENT_MAX_PERIOD_SECONDS, span_from)
-            newest = to == now_ts
             items, window_truncated, rejected = await _fetch_window_resilient(
-                client, account, frm, to, page_limit,
-                STATEMENT_MAX_PERIOD_SECONDS if newest else split_min,
+                client, account, frm, to, page_limit, split_min
             )
-            if newest and rejected:
-                # Відбито й останні дні — банк не віддає цей рахунок зовсім (напр.
-                # операцій ще не було): дробити вікна далі — десятки марних запитів.
-                probe = await _fetch_window_resilient(
-                    client, account, to - REJECT_SPLIT_MIN_SECONDS, to, page_limit
-                )
-                if probe[2]:
-                    store.mark_crawled(
-                        account, stop_reason="account_rejected", synced_to=None
-                    )
-                    return {
-                        "account": account, "count": total_added, "oldest": oldest,
-                        "stopReason": "account_rejected",
-                        "rejectedRanges": [{"dateFrom": frm, "dateTo": to}],
-                    }
-                items, window_truncated, rejected = await _fetch_window_resilient(
-                    client, account, frm, to, page_limit, split_min
-                )
             truncated = truncated or window_truncated
             # Stale-hold purge і coverage лише для прочитаного повністю.
+            confirmed = [] if window_truncated else _subtract((frm, to), rejected)
+            any_confirmed = any_confirmed or bool(confirmed)
             total_added += store.add_records(  # checkpoint після вікна
                 account, items,
-                confirmed=[] if window_truncated else _subtract((frm, to), rejected),
+                confirmed=confirmed,
                 settled_before=now_ts - INCREMENTAL_OVERLAP_SECONDS,
             )
             times = _times(items)
@@ -251,7 +268,7 @@ async def crawl_account(
     # шматки видно в stats()["gaps"]. Банк не підтвердив нічого — це збій, а не
     # кінець історії: наступний crawl має почати спочатку.
     contiguous = (
-        bool(store.coverage(account)) if since_ts is None
+        any_confirmed if since_ts is None
         else synced_to is not None and reached <= synced_to
     )
     store.mark_crawled(

@@ -229,31 +229,25 @@ async def test_nbu_rates_are_fetched_once_and_failure_is_harmless(tmp_path):
     ]
 
 
-async def test_account_rejected_by_bank_costs_two_requests(tmp_path):
-    """Регресія: банка, чию виписку банк відбиває завжди, щоразу коштувала десятки запитів."""
-    class Down(FakeBank):
-        async def get_statement(self, account, from_ts, to_ts):
-            self.calls.append((from_ts, to_ts))
-            raise SafeError("BANK_REJECTED_REQUEST", "HTTP 400")
-
-    store = CacheStore(str(tmp_path))
-    for _ in range(2):  # і кожного наступного разу
-        bank = Down()
-        result = await crawl(bank, store)
-        assert len(bank.calls) == 2
-        assert result["stopReason"] == "account_rejected"
-        assert store.synced_to("acct") is None
-
-
-async def test_young_account_is_not_taken_for_rejected(tmp_path):
-    """Банк відбиває все старше 10 діб, але новіше віддає: дробимо, як раніше."""
+@pytest.mark.parametrize("age", [1, 10, 200, 215])
+async def test_floor_of_young_account_is_found_cheaply(tmp_path, age):
+    """Регресія живої банки: усе до її створення — 400, і дроблення з'їдало таймаут."""
     class Young(FakeBank):
         async def get_statement(self, account, from_ts, to_ts):
-            if from_ts < NOW - 10 * DAY:
+            if from_ts < NOW - age * DAY:
+                self.calls.append((from_ts, to_ts))
                 raise SafeError("BANK_REJECTED_REQUEST", "HTTP 400")
             return await super().get_statement(account, from_ts, to_ts)
 
+    first = max(age - 3, 0) * DAY + 60
     store = CacheStore(str(tmp_path))
-    result = await crawl(Young([tx("fresh", NOW - 3 * DAY)]), store)
-    assert ids(store) == {"fresh"}
+    bank = Young([tx("first", NOW - first), tx("last", NOW - 60)])
+    result = await crawl(bank, store)
     assert result["stopReason"] == "reached_data_floor"
+    assert len(bank.calls) <= age // 31 + 14
+    if age > 2:
+        assert ids(store) == {"first", "last"}
+        assert store.synced_to("acct") == NOW
+        bank.calls.clear()
+        await crawl(bank, store)
+        assert len(bank.calls) <= 8  # далі межу майже не чіпаємо

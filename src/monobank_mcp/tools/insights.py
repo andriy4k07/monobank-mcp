@@ -259,15 +259,10 @@ def _data_quality(
     ]
     stale = [a for a in selected if status[a]["stale"]]
     synced_to = None if not synced or None in synced else min(synced)
-    refused = [a for a in selected if status[a]["stopReason"] == "account_rejected"]
     warnings = []
-    if refused:
-        warnings.append(
-            "Банк не віддає виписку рахунків (можливо, операцій ще не було): " + ", ".join(refused)
-        )
     if not selected:
         warnings.append("Кеш порожній: виклич crawl_transactions.")
-    elif any(status[a].get("syncedTo") is None for a in selected if a not in refused):
+    elif synced_to is None:
         warnings.append("Історія завантажена не повністю: виклич crawl_transactions.")
     if stale:
         warnings.append("Кеш застарів (понад добу): виклич crawl_transactions.")

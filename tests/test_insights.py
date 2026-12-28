@@ -385,12 +385,3 @@ async def test_conversion_uses_rate_of_transaction_day(store, server):
     data = await call_tool(server, "analyze_spending", {"currency": 840})
     assert data["totals"]["totalOut"] == -11
     assert data["transactionsAtLatestRate"] == 0  # долар у долар: курс не потрібен
-
-
-async def test_summary_names_account_refused_by_bank(store, server):
-    put(store, "card", NOW, -10)
-    store.mark_crawled("card", stop_reason="empty_stop", synced_to=NOW)
-    store.mark_crawled("fop", stop_reason="account_rejected", synced_to=None)
-    warnings = (await call_tool(server, "get_financial_summary"))["data"]["warnings"]
-    assert any("fop" in w for w in warnings)
-    assert not any("не повністю" in w for w in warnings)  # crawl тут не допоможе
