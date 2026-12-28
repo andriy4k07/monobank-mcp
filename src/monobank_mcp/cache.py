@@ -51,7 +51,14 @@ _COVERAGE = """CREATE TABLE coverage (
     date_to INTEGER NOT NULL,
     PRIMARY KEY (account, date_from)
 )"""
-_SCHEMA_VERSION = 2
+# v3. Офіційний курс НБУ до гривні за одиницю валюти на кожен день.
+_NBU_RATES = """CREATE TABLE nbu_rates (
+    currency INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    rate TEXT NOT NULL,
+    PRIMARY KEY (currency, day)
+)"""
+_SCHEMA_VERSION = 3
 _MAX_TS = 2**62
 
 
@@ -160,9 +167,11 @@ class CacheStore:
             for statement in _SCHEMA:
                 db.execute(statement)
             self._import_legacy(db)
-        db.execute(_COVERAGE)
-        # v1 рухав synced_to через діри — історію треба один раз перечитати.
-        db.execute("UPDATE accounts SET synced_to = NULL")
+        if version < 2:
+            db.execute(_COVERAGE)
+            # v1 рухав synced_to через діри — історію треба один раз перечитати.
+            db.execute("UPDATE accounts SET synced_to = NULL")
+        db.execute(_NBU_RATES)
         db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     def _import_legacy(self, db: sqlite3.Connection) -> None:
@@ -359,3 +368,23 @@ class CacheStore:
         with self._db() as db:
             row = db.execute("SELECT rates FROM currency_rates").fetchone()
         return json.loads(row[0]) if row else []
+
+    def save_nbu_rates(self, currency: int, rates: dict[str, str]) -> None:
+        """rates — {день YYYY-MM-DD: курс}."""
+        with self._db(write=True) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO nbu_rates VALUES (?, ?, ?)",
+                [(currency, day, rate) for day, rate in rates.items()],
+            )
+
+    def load_nbu_rates(self) -> list[tuple[int, str, str]]:
+        """[(валюта, день, курс)]."""
+        with self._db() as db:
+            return db.execute("SELECT currency, day, rate FROM nbu_rates").fetchall()
+
+    def nbu_span(self, currency: int) -> tuple[str | None, str | None]:
+        """Перший і останній збережені дні курсу НБУ."""
+        with self._db() as db:
+            return db.execute(
+                "SELECT MIN(day), MAX(day) FROM nbu_rates WHERE currency = ?", (currency,)
+            ).fetchone()

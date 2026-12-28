@@ -19,7 +19,7 @@ from mcp.types import ToolAnnotations
 from monobank_mcp.client import MonobankClient, SafeError
 from monobank_mcp.config import Config
 from monobank_mcp.cache import CacheStore
-from monobank_mcp.tools.common import KYIV, to_json
+from monobank_mcp.tools.common import KYIV, positive_rate, to_json
 
 # ISO 4217 numeric -> alpha. Невідомий код залишається лише числовим.
 CURRENCY_ALPHA = {
@@ -88,6 +88,23 @@ def normalize_entry(entry) -> dict | None:
     if cross is not None:
         row["rateCross"] = cross
     return row
+
+
+def nbu_by_day(raw: list, code: int) -> dict[str, str]:
+    """Відповідь НБУ -> {YYYY-MM-DD: гривень за одиницю}; незрозумілі рядки пропускає."""
+    rates = {}
+    for row in raw:
+        if not isinstance(row, dict) or row.get("r030") != code:
+            continue
+        # rate буває за 100 одиниць, rate_per_unit — завжди за одну.
+        rate = positive_rate(row.get("rate_per_unit"))
+        try:
+            day = datetime.strptime(str(row.get("exchangedate")), "%d.%m.%Y")
+        except ValueError:
+            continue
+        if rate is not None:
+            rates[day.strftime("%Y-%m-%d")] = str(rate)
+    return rates
 
 
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:

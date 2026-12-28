@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import httpx
 import pytest
 
 from monobank_mcp.__main__ import main
 from monobank_mcp.cache import DB_NAME, CacheStore
 from monobank_mcp.client import SafeError
+from monobank_mcp.tools.crawler import refresh_nbu_rates
 
-from conftest import DAY, FIXTURES_DIR, NOW
+from conftest import DAY, FIXTURES_DIR, NOW, make_client, make_config
 from test_windows import FakeBank, crawl, ids, tx
 
 HOLE = (NOW - 100 * DAY, NOW - 98 * DAY)
@@ -111,7 +113,7 @@ def test_v1_database_is_migrated_in_place(tmp_path):
     assert store.synced_to("acct") is None
     assert store.coverage("acct") == []
     db = sqlite3.connect(tmp_path / DB_NAME)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
     assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     db.close()
 
@@ -183,3 +185,45 @@ async def test_total_rejection_is_not_a_finished_history(tmp_path):
     assert store.synced_to("acct") is None
     await crawl(FakeBank([old]), store)
     assert ids(store) == {"old"}
+
+
+def test_v2_upgrade_keeps_synced_history(tmp_path):
+    store = CacheStore(str(tmp_path))
+    store.add_records("a", [], confirmed=[(10, 20)], settled_before=20)
+    store.mark_crawled("a", stop_reason="empty_stop", synced_to=NOW)
+    db = sqlite3.connect(tmp_path / DB_NAME)
+    db.executescript("DROP TABLE nbu_rates; PRAGMA user_version = 2;")
+    db.close()
+    assert store.load_nbu_rates() == []
+    assert store.synced_to("a") == NOW and store.coverage("a") == [(10, 20)]
+
+
+async def test_nbu_rates_are_fetched_once_and_failure_is_harmless(tmp_path):
+    requests, status = [], [503]
+
+    async def handler(request):
+        requests.append(request)
+        code = {"usd": 840, "eur": 978}[request.url.params["valcode"]]
+        return httpx.Response(status[0], json=[
+            {"exchangedate": "17.12.2025", "r030": code, "rate": 4250.5, "units": 100,
+             "rate_per_unit": 42.505},
+            {"exchangedate": "bad", "r030": code, "rate_per_unit": 1},
+            {"exchangedate": "16.12.2025", "r030": 1, "rate_per_unit": 1},
+        ])
+
+    client = make_client(
+        make_config(tmp_path, fixtures=False), transport=httpx.MockTransport(handler)
+    )
+    store = CacheStore(str(tmp_path))
+    assert await refresh_nbu_rates(client, store) == "ok" and not requests  # кеш порожній
+    store.add_records("a", [tx("t", NOW)])
+    assert "НБУ" in await refresh_nbu_rates(client, store)
+    status[0], requests[:] = 200, []
+    assert await refresh_nbu_rates(client, store) == "ok"
+    assert await refresh_nbu_rates(client, store) == "ok"
+    assert len(requests) == 2  # USD і EUR; удруге все вже є
+    assert all(r.url.host == "bank.gov.ua" and "X-Token" not in r.headers for r in requests)
+    assert requests[0].url.params["start"] == "20251217"
+    assert store.load_nbu_rates() == [
+        (840, "2025-12-17", "42.505"), (978, "2025-12-17", "42.505"),
+    ]
