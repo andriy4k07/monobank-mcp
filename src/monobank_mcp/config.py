@@ -33,6 +33,11 @@ DEFAULT_REQUEST_INTERVAL = 1.0
 # исчерпанной (экономия запросов на старых периодах без операций).
 DEFAULT_EMPTY_STOP = 12
 
+# Стеля ПОСЛІДОВНО порожніх вікон для full-краулу без since: MONOBANK_EMPTY_STOP
+# на full не діє (щоб не губити рідкісні транзакції), але без стелі повний
+# перекач крутив ~107 порожніх вікон до 2017-го (live-лог) — жерло 429-квоти.
+DEFAULT_FULL_EMPTY_STOP = 24
+
 # Таймаут HTTP-запроса к api.monobank.ua, секунды.
 DEFAULT_TIMEOUT = 20
 
@@ -160,6 +165,9 @@ class Config:
     timeout: float = DEFAULT_TIMEOUT
     # Записів на один виклик; 500 — за OpenAPI-специфікою, len >= — можливе обрізання.
     page_limit: int = DEFAULT_PAGE_LIMIT
+    # Стеля поспіль порожніх вікон для full-краулу без since (нові поля —
+    # лише в кінці: Config збирають позиційно).
+    full_empty_stop: int = DEFAULT_FULL_EMPTY_STOP
 
 
 def load_config() -> Config:
@@ -184,6 +192,9 @@ def load_config() -> Config:
         "MONOBANK_REQUEST_INTERVAL", DEFAULT_REQUEST_INTERVAL
     )
     cfg.empty_stop = _env_int("MONOBANK_EMPTY_STOP", DEFAULT_EMPTY_STOP)
+    cfg.full_empty_stop = _env_int(
+        "MONOBANK_FULL_EMPTY_STOP", DEFAULT_FULL_EMPTY_STOP
+    )
     cfg.mask_pii = _env_bool("MONOBANK_MASK_PII", True)
     cfg.timeout = _env_float("MONOBANK_TIMEOUT", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT
     # Понад офіційні 500 не піднімаємо: повна сторінка виглядала б неповною.

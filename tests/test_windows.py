@@ -78,11 +78,36 @@ async def test_crawl_full_ignores_empty_stop(tmp_path):
 
 @pytest.mark.parametrize("since", [None, -5])
 async def test_crawl_full_stops_at_history_floor(tmp_path, since):
-    """Регресія: full без since йшов до 1970 року й падав на від'ємному from."""
+    """Регресія: full ішов до 1970 року й падав на від'ємному from (стелю
+    порожніх вікон для full-без-since тестує окремий тест нижче)."""
     bank = FakeBank([tx("a", NOW - DAY)])
-    await crawl(bank, CacheStore(str(tmp_path)), full=True, since_ts=since)
+    await crawl(bank, CacheStore(str(tmp_path)), full=True, since_ts=since,
+                full_empty_limit=10**9)
     assert bank.calls[-1][0] == HISTORY_FLOOR_TS
     assert len(bank.calls) < 120
+
+
+async def test_full_crawl_without_since_stops_at_empty_cap(tmp_path):
+    """full без since більше не мелє 100+ порожніх вікон до 2017-го (live-лог
+    #6): після стелі поспіль порожніх вікон — empty_stop."""
+    bank = FakeBank([tx("a", NOW - DAY)])
+    result = await crawl(bank, CacheStore(str(tmp_path)), full=True,
+                         full_empty_limit=24)
+    assert result["stopReason"] == "empty_stop"
+    assert len(bank.calls) == 25  # вікно з даними + 24 поспіль порожні
+    assert bank.calls[-1][0] > HISTORY_FLOOR_TS  # до floor не дійшли
+
+
+async def test_full_with_since_ignores_empty_cap(tmp_path):
+    """Стеля порожніх вікон — лише для full без since; з since межі задає
+    сам користувач."""
+    store = CacheStore(str(tmp_path))
+    bank = FakeBank([tx("old", NOW - 200 * DAY)])
+    result = await crawl(
+        bank, store, full=True, since_ts=NOW - 300 * DAY, full_empty_limit=5,
+    )
+    assert result["stopReason"] == "reached_since"
+    assert "old" in ids(store)
 
 
 async def test_crawl_pages_through_full_responses(tmp_path):

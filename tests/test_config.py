@@ -118,6 +118,7 @@ def test_load_config_defaults(monkeypatch):
     assert cfg.mask_pii is True
     assert cfg.request_interval == 1.0
     assert cfg.empty_stop == 12
+    assert cfg.full_empty_stop == 24
     assert cfg.timeout == 20
     assert cfg.page_limit == 500
     assert cfg.cache_dir.endswith(os.path.join("monobank-mcp"))
@@ -174,6 +175,7 @@ def test_load_config_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("MONOBANK_CACHE_DIR", str(tmp_path / "kd"))
     monkeypatch.setenv("MONOBANK_REQUEST_INTERVAL", "1.5")
     monkeypatch.setenv("MONOBANK_EMPTY_STOP", "3")
+    monkeypatch.setenv("MONOBANK_FULL_EMPTY_STOP", "8")
     monkeypatch.setenv("MONOBANK_MASK_PII", "false")
     monkeypatch.setenv("MONOBANK_TIMEOUT", "5")
     cfg = load_config()
@@ -182,6 +184,7 @@ def test_load_config_overrides(monkeypatch, tmp_path):
     assert cfg.export_dir == os.path.join(str(tmp_path / "kd"), "exports")
     assert cfg.request_interval == 1.5
     assert cfg.empty_stop == 3
+    assert cfg.full_empty_stop == 8
     assert cfg.mask_pii is False
     assert cfg.timeout == 5
 

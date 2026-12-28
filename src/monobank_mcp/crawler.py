@@ -7,7 +7,9 @@ API дозволяє один виклик /personal/statement максимум 
 - повна сторінка (len >= page_limit) дочитується за правилом специфікації:
   повторити запит, змінивши `to` на час найстарішої отриманої транзакції;
 - сусідні вікна й сторінки мають спільну межу, дублі прибирає upsert за id;
-- зупинка після `empty_stop` послідовних порожніх вікон на акаунт;
+- зупинка після `empty_stop` послідовних порожніх вікон на акаунт (для full
+  без since — стеля `full_empty_limit`, бо 100+ порожніх вікон до floor
+  лише марнують 429-квоту);
 - якщо вся історія вже завантажена (synced_to), без `since` читається лише
   нове з перекриттям INCREMENTAL_OVERLAP_SECONDS;
 - checkpoint на диск після кожного вікна — переживає обрив посеред акаунта.
@@ -118,8 +120,15 @@ async def crawl_account(
     full: bool = False,
     empty_stop: int,
     page_limit: int,
+    full_empty_limit: int = 24,
 ) -> dict:
-    """Крутить один акаунт; повертає {account, count, oldest, stopReason}."""
+    """Крутить один акаунт; повертає {account, count, oldest, stopReason}.
+
+    full_empty_limit — стеля поспіль порожніх вікон для full-краулу без
+    since: MONOBANK_EMPTY_STOP на full не діє (щоб не губити рідкісні
+    транзакції), але й крутити 100+ порожніх вікон до самого floor —
+    марне жерло 429-квоти.
+    """
     to = min(until_ts if until_ts is not None else now_ts, now_ts)
     until = to
     synced_to = store.synced_to(account)
@@ -171,6 +180,9 @@ async def crawl_account(
             stop_reason = "reached_data_floor"
             break
         if not full and not incremental and empty_run >= empty_stop:
+            stop_reason = "empty_stop"
+            break
+        if full and since_ts is None and empty_run >= full_empty_limit:
             stop_reason = "empty_stop"
             break
 

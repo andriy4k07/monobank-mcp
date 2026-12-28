@@ -390,6 +390,28 @@ async def test_crawl_unknown_account_rejected(tmp_path):
     assert "acct-нет" in str(excinfo.value)
 
 
+async def test_crawl_full_wires_full_empty_stop(tmp_path):
+    """full без since зупиняється на стелі MONOBANK_FULL_EMPTY_STOP (wiring
+    cfg -> crawl_account), а не мелє вікна до 2017-го."""
+    cfg = make_config(tmp_path)
+    cfg.full_empty_stop = 3
+    client = make_client(cfg, FakeClock())
+    calls: list[tuple[int, int]] = []
+    original = client.get_statement
+
+    async def counting(account, from_ts, to_ts):
+        calls.append((from_ts, to_ts))
+        return await original(account, from_ts, to_ts)
+
+    client.get_statement = counting
+    data = await call_tool(
+        create_server(cfg, client=client),
+        "crawl_transactions", {"accounts": "acct-uah-01", "full": True},
+    )
+    assert data["accounts"][0]["stopReason"] == "empty_stop"
+    assert len(calls) == 1 + 3  # вікно з 30 записами + стеля з 3 порожніх
+
+
 # ---------------------------------------------------------------- export_cache
 
 

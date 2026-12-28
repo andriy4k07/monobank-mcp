@@ -65,8 +65,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "Верхня межа періоду (по замовчуванню — зараз)"
         ))] = None,
         full: Annotated[bool, Field(description=(
-            "True — перечитати все до самого початку історії, не зупиняючись "
-            "на порожніх вікнах (MONOBANK_EMPTY_STOP)"
+            "True — перечитати всю історію з самого початку, не зупиняючись "
+            "на порожніх вікнах (MONOBANK_EMPTY_STOP); для такого краулу без "
+            "since діє стеля MONOBANK_FULL_EMPTY_STOP (типово 24) поспіль "
+            "порожніх вікон"
         ))] = False,
     ) -> str:
         now_ts = int(client.now())
@@ -124,6 +126,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                     full=full,
                     empty_stop=config.empty_stop,
                     page_limit=config.page_limit,
+                    full_empty_limit=config.full_empty_stop,
                 ))
             except SafeError as exc:
                 # Незавершений акаунт не повинен виглядати завершеним:
