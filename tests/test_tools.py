@@ -637,3 +637,79 @@ async def test_crawl_error_keeps_other_accounts(tmp_path, code, second):
     assert (fop.get("count") == 1) if second == "ok" else ("SKIPPED" in fop["error"])
     # Валюта збережена, хоча crawl рахунку обірвався.
     assert CacheStore(cfg.cache_dir).account_currency("bad") == 840
+
+
+# ---------------------------------- обірваний акаунт: чекпоінти й чесна meta
+
+
+async def test_mid_account_429_keeps_checkpoints_without_tool_error(tmp_path):
+    """P2-6 (залишок питання (а) HANDOFF): 429 на 2-му вікні акаунта —
+    запис 1-го вікна лишається на диску, результат = {account, error, ...},
+    а виклик інструмента НЕ isError (без UnexpectedToolError від SDK)."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+
+    async def info():
+        client.known_accounts.update(one={"currencyCode": 980})
+        return {"accounts": [{"id": "one", "type": "black"}], "jars": []}
+
+    calls: list[tuple[int, int]] = []
+
+    async def statement(account, from_ts, to_ts):
+        calls.append((from_ts, to_ts))
+        if len(calls) == 2:  # обрив посеред акаунта, друге вікно
+            raise SafeError("RATE_LIMITED", "429 після 6 спроб")
+        return [{"id": f"tx-{len(calls)}", "time": from_ts + 1, "amount": -100}]
+
+    client.get_client_info, client.get_statement = info, statement
+    result = await create_server(cfg, client=client).call_tool(
+        "crawl_transactions", {"since": NOW - 62 * DAY}
+    )
+    assert not result.is_error, result  # SafeError не просочився до SDK-гарда
+    entry = json.loads(result.content[0].text)["accounts"][0]
+    assert entry["account"] == "one" and "RATE_LIMITED" in entry["error"]
+    store = CacheStore(cfg.cache_dir)
+    assert {r["id"] for r in store.load_account("one")} == {"tx-1"}  # чекпоінт 1-го вікна
+
+
+@pytest.mark.parametrize("code", ["NOT_FOUND", "BANK_RESPONSE"])
+async def test_failed_account_marked_error_not_complete(tmp_path, code):
+    """P2-4: загиблий акаунт отримує lastCrawl + stopReason='error:<code>' і
+    partial=True — машинне виправлення асиметрії meta.json із live-логу."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+
+    async def info():
+        client.known_accounts.update(
+            dead={"currencyCode": 980}, alive={"currencyCode": 980}
+        )
+        return {"accounts": [
+            {"id": "dead", "type": "black"}, {"id": "alive", "type": "black"},
+        ]}
+
+    async def statement(account, from_ts, to_ts):
+        if account == "dead":
+            raise SafeError(code, "збій вікна")
+        return [{"id": "ok", "time": from_ts + 1, "amount": 5}]
+
+    client.get_client_info, client.get_statement = info, statement
+    data = await call_tool(
+        create_server(cfg, client=client),
+        "crawl_transactions", {"since": str(NOW - DAY)},
+    )
+    by = {entry["account"]: entry for entry in data["accounts"]}
+    assert by["dead"]["partial"] is True
+    assert code in by["dead"]["error"] and "count" not in by["dead"]
+    assert "partial" not in by["alive"]  # завершений — без прапорця
+
+    stats = CacheStore(cfg.cache_dir).stats()
+    assert stats["dead"]["stopReason"] == f"error:{code}"
+    assert stats["dead"]["lastCrawl"]  # спроба зафіксована…
+    assert stats["dead"]["syncedTo"] is None  # …але «завершений» — ні
+    assert stats["alive"]["stopReason"] == "reached_since"
+    # cache_status (machine-facing) розрізняє «завершений» й «обірваний».
+    status = await call_tool(
+        create_server(cfg, client=make_client(cfg)), "cache_status"
+    )
+    assert status["accounts"]["dead"]["stopReason"] == f"error:{code}"
+    assert status["accounts"]["alive"]["stopReason"] == "reached_since"
