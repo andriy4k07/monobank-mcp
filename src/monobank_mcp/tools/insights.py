@@ -327,7 +327,10 @@ def summary(
         "refunds": spent["refunds"],
         "expenses": expenses,
         "net": totals["net"],
-        "savingsRatePercent": round(totals["net"] / income * 100, 1) if income else None,
+        # Повернення за покупки минулих місяців можуть підняти net вище доходу.
+        "savingsRatePercent": (
+            min(round(totals["net"] / income * 100, 1), 100.0) if income else None
+        ),
         "topCategories": [
             {
                 "group": g["group"],
@@ -403,7 +406,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             record = entry.record
             if entry.own_transfer:
                 continue
-            if not record.get("counterName") and record.get("mcc") not in TRANSFER_MCC:
+            if record.get("mcc") not in TRANSFER_MCC and (
+                not record.get("counterName")
+                # Списання без IBAN — покупка, навіть якщо банк назвав продавця.
+                or (record.get("amount") or 0) < 0 and not record.get("counterIban")
+            ):
                 continue
             name = _TRANSFER_PREFIX_RE.sub(
                 "", str(record.get("counterName") or record.get("description") or "—").strip()
