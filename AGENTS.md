@@ -1,0 +1,43 @@
+# AGENTS.md
+
+This file provides guidance to AI coding agents (Hermes, Claude Code, Codex, …) when working with code in this repository.
+
+## What this is
+
+Independent Python MCP server for read-only Monobank (Ukrainian neobank) Personal API access:
+balances, transaction history (server-side windowed crawler into a local disk cache),
+currency rates, CSV/JSON export and MCC spend analytics. No write endpoints are ever called.
+
+Code comments and docstrings are in Russian, the README and docs are in Ukrainian — follow that convention in new code.
+
+## Commands
+
+```sh
+.venv/bin/pip install -e ".[dev]"          # install with dev deps
+.venv/bin/python -m pytest tests -q        # run all tests
+.venv/bin/python -m pytest tests/test_windows.py  # single file
+```
+
+Tests are offline: httpx `MockTransport` plus `MONOBANK_FIXTURES_DIR` fixture mode; clock/sleep/rng are injected, so no network and no sleeps. Never add a test that hits the live API.
+
+## Architecture
+
+Entry point `__main__.py:main` builds `server.create_server(config)` (an `MCPServer` from the official MCP SDK 2.x — NOT FastMCP; the `mcp>=2.3,<3` upper bound is mandatory, 2.0.0 removed `mcp.server.fastmcp`) and runs it on stdio. stderr carries only ERROR-level logs because MCP clients render any stderr line as an error; operational logs go to a rotated `server.log` in the cache dir.
+
+**Tool registration pattern.** Each module in `src/monobank_mcp/tools/` exposes `register(mcp, client, config)`; `server.create_server` calls them in a fixed order. Tools are async, return ready-made strings, declare `ToolAnnotations(read_only_hint=True, destructive_hint=False, ...)` and use `Annotated[..., Field(...)]` parameters. Validation errors raise `ToolError` from `mcp.server.mcpserver.exceptions`.
+
+**HTTP client (`client.py`).** httpx-based with a shared token bucket (`MONOBANK_REQUEST_INTERVAL`, ~2 req/s — Monobank 429s bursts above that), exponential backoff with jitter honouring `Retry-After`, and `SafeError` whose messages never echo the bank response body or the token. Fixture mode (`MONOBANK_FIXTURES_DIR`) serves canned JSON instead of HTTP — the same path tests and demos use.
+
+**Hard API limits (verified 2026-12, see docs/monobank-api-notes.md).** `GET /personal/client-info` (there is NO `/personal/customer-info`); `GET /personal/statement/{account}/{from}/{to}` rejects periods > 31 days with HTTP 400 and truncates the page (official spec caps it low — detect truncation by page size against `MONOBANK_PAGE_LIMIT` and sub-divide, never trust "few rows means full window"); `/personal/transactions/cursor` seeds the history start; `/bank/currency` is public. Amounts are kopiyky — expose both `*_minor` and converted units.
+
+**Crawler (`crawler.py`).** Walks 31-day windows backward from now (or `until`), switches to 7-day slices when a window hits the page limit, dedupes by transaction `id`, stops per account after `MONOBANK_EMPTY_STOP` consecutive silent windows, and checkpoints to disk after every account so a killed run keeps earlier results.
+
+**Cache (`cache.py`).** One JSON store per account plus `meta.json`; atomic writes (tmp+rename), dedupe by `id`. All read/export/analytics tools work off this cache, so repeated questions cost zero API calls. `export_cache` may write only inside `MONOBANK_EXPORT_DIR` (path allowlist, `..` rejected).
+
+**Config (`config.py`).** Env-only, prefix `MONOBANK_*`; `MONOBANK_API_KEY` also resolves via `MONOBANK_API_KEY_FILE` (Docker secret) and accepts the legacy name `MONOBANK_PERSONAL_API`. Helpers `_env_int/_env_float/_env_bool/_env_secret` follow the family pattern.
+
+## Owner's hard rules
+
+- Read-only by design: never add tools or code paths that call Monobank write endpoints (`/personal/webhook` and friends).
+- The token and real customer data never enter the repo: fixtures are synthetic, logs never contain the token, PII masking (`MONOBANK_MASK_PII`) defaults to on.
+- Commit messages in English (Conventional Commits, `feat:`/`fix:`/`docs:`/`chore:` with scope); docs and README in Ukrainian.
