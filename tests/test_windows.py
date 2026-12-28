@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from monobank_mcp.cache import CacheStore
+from monobank_mcp.client import SafeError
 from monobank_mcp.config import HISTORY_FLOOR_TS, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.crawler import crawl_account
 
@@ -191,6 +192,78 @@ async def test_interrupted_crawl_is_not_marked_synced(tmp_path):
         await crawl(Broken([tx("a", NOW - DAY)]), store)
     assert ids(store) == {"a"}  # перше вікно збережено
     assert store.synced_to("acct") is None
+
+
+# ------------------------------------------------- HTTP 400 на окремих вікнах
+
+
+class RejectingBank(FakeBank):
+    """Банк відхиляє HTTP 400 кожний запит, чий from_ts нижчий за before."""
+
+    def __init__(self, txs=(), cap=500, *, before: int) -> None:
+        super().__init__(txs, cap)
+        self.before = before
+
+    async def get_statement(self, account, from_ts, to_ts):
+        if from_ts < self.before:
+            raise SafeError("BANK_REJECTED_REQUEST", "HTTP 400")
+        return await super().get_statement(account, from_ts, to_ts)
+
+
+async def test_crawl_survives_400_and_stops_at_data_floor(tmp_path):
+    """Регресія live-логу (запуск #6): 400 на давньому вікні вбивав усю
+    історію рахунку. Тепер — бінарне звуження, rejectedRanges і floor-stop."""
+    data_floor = NOW - 300 * DAY
+    bank = RejectingBank([tx("a", NOW - 10 * DAY), tx("b", NOW - 200 * DAY)],
+                         before=data_floor)
+    store = CacheStore(str(tmp_path))
+    result = await crawl(bank, store, full=True)
+    assert ids(store) == {"a", "b"}  # усе, що є над floor, докраулене
+    assert result["stopReason"] == "reached_data_floor"
+    assert result["possiblyTruncated"] is True
+    rejected = result["rejectedRanges"]
+    assert rejected, "відбиті діапазони мають бути зафіксовані"
+    assert all(r["dateFrom"] >= HISTORY_FLOOR_TS for r in rejected)
+    # Звуження ніколи не заходило нижче floor, а після двох повністю
+    # відбитих вікон краул зупинився, а не крутився до 2017-го.
+    assert min(f for f, _ in bank.calls) >= HISTORY_FLOOR_TS
+    assert bank.calls[-1][0] > data_floor - 4 * STATEMENT_MAX_PERIOD_SECONDS
+
+
+async def test_crawl_one_rejected_window_does_not_kill_history(tmp_path):
+    """Один 400 посеред історії: діра локується й пропускається, старші
+    вікна з даними доходять до кешу, stopReason — як без діри."""
+    hole_from, hole_to = NOW - 60 * DAY, NOW - 58 * DAY
+
+    class HoleBank(FakeBank):
+        async def get_statement(self, account, from_ts, to_ts):
+            if from_ts < hole_to and to_ts > hole_from:
+                raise SafeError("BANK_REJECTED_REQUEST", "HTTP 400")
+            return await super().get_statement(account, from_ts, to_ts)
+
+    bank = HoleBank([tx("new", NOW - DAY), tx("old", NOW - 100 * DAY)])
+    store = CacheStore(str(tmp_path))
+    result = await crawl(bank, store, since_ts=NOW - 110 * DAY)
+    assert ids(store) == {"new", "old"}  # старші вікна не постраждали
+    assert result["stopReason"] == "reached_since"
+    assert any(
+        r["dateFrom"] < hole_to and r["dateTo"] > hole_from
+        for r in result["rejectedRanges"]
+    ), "діра має бути зафіксована в rejectedRanges"
+
+
+async def test_crawl_non_rejected_safeerror_still_propagates(tmp_path):
+    """429/мережу звуження не лікує: SafeError летить догори як раніше."""
+    class RateLimited(RejectingBank):
+        async def get_statement(self, account, from_ts, to_ts):
+            if self.calls:
+                raise SafeError("RATE_LIMITED", "429 після спроб")
+            return await super().get_statement(account, from_ts, to_ts)
+
+    store = CacheStore(str(tmp_path))
+    with pytest.raises(SafeError) as excinfo:
+        await crawl(RateLimited([tx("a", NOW - DAY)], before=NOW - 300 * DAY), store)
+    assert excinfo.value.code == "RATE_LIMITED"
 
 
 # ----------------------------------------------------------------- сховище
