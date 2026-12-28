@@ -32,4 +32,35 @@ jobs:
       - name: Run test suite
         env:
           PYTHONFAULTHANDLER: "1"
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ -q --cov=monobank_mcp --cov-report=term-missing
+
+  # Відсоток покриття для бейджа README: JSON у гілці badges, без сторонніх сервісів.
+  coverage-badge:
+    needs: tests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Measure coverage
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pytest tests/ -q --cov=monobank_mcp
+      - name: Publish badge
+        run: |
+          total=$(python -m coverage report --format=total)
+          if [ "$total" -ge 90 ]; then color=brightgreen
+          elif [ "$total" -ge 75 ]; then color=yellow
+          else color=red; fi
+          mkdir "$RUNNER_TEMP/badge" && cd "$RUNNER_TEMP/badge"
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' "$total" "$color" > coverage.json
+          git init -q -b badges
+          git add coverage.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "coverage: $total%"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" badges
