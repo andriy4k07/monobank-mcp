@@ -56,7 +56,10 @@ def _setup_logging(cache_dir: str) -> None:
 
 
 async def _sync(config) -> int:
-    """Курси й crawl усіх рахунків; JSON у stdout, код виходу 1 — якщо щось не вдалося."""
+    """Курси й crawl усіх рахунків; JSON у stdout. Код виходу 1 — лише коли
+    акаунт завершився з 'error' або стався фатальний SafeError/ToolError
+    (недійсний токен, cache.lock зайнятий другим краулом); м'який збій курсів
+    лишається warning'ом і полем nbuRates — код тоді 0."""
     from monobank_mcp.cache import CacheStore
     from monobank_mcp.client import MonobankClient, SafeError
     from monobank_mcp.tools.common import to_json
