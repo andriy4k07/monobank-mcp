@@ -8,6 +8,8 @@ API дозволяє один виклик /personal/statement максимум 
   повторити запит, змінивши `to` на час найстарішої отриманої транзакції;
 - сусідні вікна й сторінки мають спільну межу, дублі прибирає upsert за id;
 - зупинка після `empty_stop` послідовних порожніх вікон на акаунт;
+- якщо вся історія вже завантажена (synced_to), без `since` читається лише
+  нове з перекриттям INCREMENTAL_OVERLAP_SECONDS;
 - checkpoint на диск після кожного вікна — переживає обрив посеред акаунта.
 
 Тестується з підставним клієнтом: без мережі й без снів.
@@ -16,6 +18,10 @@ API дозволяє один виклик /personal/statement максимум 
 from __future__ import annotations
 
 from monobank_mcp.config import HISTORY_FLOOR_TS, STATEMENT_MAX_PERIOD_SECONDS
+
+# Перекриття ловить холди, проведені чи скасовані після минулого crawl. 30 діб
+# разом із новою добою вміщаються в одне вікно, тож щоденне оновлення — 1 запит.
+INCREMENTAL_OVERLAP_SECONDS = 30 * 86400
 
 
 def _times(items: list[dict]) -> list[int]:
@@ -59,8 +65,16 @@ async def crawl_account(
 ) -> dict:
     """Крутить один акаунт; повертає {account, count, oldest, stopReason}."""
     to = min(until_ts if until_ts is not None else now_ts, now_ts)
-    lower = max(since_ts if since_ts is not None else HISTORY_FLOOR_TS, HISTORY_FLOOR_TS)
-    stop_reason = "reached_since" if since_ts is not None else "reached_history_start"
+    until = to
+    synced_to = store.synced_to(account)
+    incremental = since_ts is None and not full and synced_to is not None
+    if incremental:
+        lower, stop_reason = synced_to - INCREMENTAL_OVERLAP_SECONDS, "incremental"
+    elif since_ts is not None:
+        lower, stop_reason = since_ts, "reached_since"
+    else:
+        lower, stop_reason = HISTORY_FLOOR_TS, "reached_history_start"
+    lower = max(lower, HISTORY_FLOOR_TS)
 
     total_added = 0
     oldest: int | None = None
@@ -81,25 +95,23 @@ async def crawl_account(
         else:
             empty_run += 1
 
-        if not full and empty_run >= empty_stop:
+        to = frm
+        if not full and not incremental and empty_run >= empty_stop:
             stop_reason = "empty_stop"
             break
-        to = frm
 
-    records = store.load_account(account)
-    all_times = _times(records)
-    cached_oldest = min(all_times, default=None)
+    # Історія суцільна до `until`, якщо читали без since або дійшли (to) до вже
+    # завантаженого. Інакше між ними діра, і synced_to не рухаємо.
+    contiguous = since_ts is None or (synced_to is not None and to <= synced_to)
     store.mark_crawled(
         account,
-        count=len(records),
-        oldest=cached_oldest,
-        newest=max(all_times, default=None),
         stop_reason=stop_reason,
+        synced_to=max(until, synced_to or 0) if contiguous else None,
     )
     result = {
         "account": account,
         "count": total_added,
-        "oldest": oldest if oldest is not None else cached_oldest,
+        "oldest": oldest,
         "stopReason": stop_reason,
     }
     if truncated:

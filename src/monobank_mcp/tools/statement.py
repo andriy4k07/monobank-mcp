@@ -12,6 +12,7 @@ from pydantic import Field
 from monobank_mcp.client import MonobankClient, SafeError
 from monobank_mcp.config import Config, STATEMENT_MAX_PERIOD_SECONDS
 from monobank_mcp.cache import CacheStore
+from monobank_mcp.ledger import categorize
 from monobank_mcp.tools.common import (
     parse_bound, rate_lookup, to_json, project_transaction,
 )
@@ -87,9 +88,16 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         store = CacheStore(config.cache_dir)
         lookup = rate_lookup(store.load_currency_rates())
         account_currency = (
-            client.account_currencies.get(account) or store.account_currency(account)
+            client.known_accounts.get(account, {}).get("currencyCode")
+            or store.account_currency(account)
         )
-        rows = [project_transaction(item, account, account_currency, lookup) for item in items]
+        rules = store.category_rules()
+        rows = [
+            project_transaction(
+                item, account, account_currency, lookup, categorize(item, rules)
+            )
+            for item in items
+        ]
         truncated = len(items) >= config.page_limit
         oldest = min(
             (i["time"] for i in items if isinstance(i, dict) and isinstance(i.get("time"), int)),

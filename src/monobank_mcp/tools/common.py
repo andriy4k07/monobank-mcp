@@ -6,8 +6,6 @@ import json
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from monobank_mcp.mcc import mcc_label
-
 # Символи основних валют monobank.
 CURRENCY_SYMBOLS = {980: "₴", 840: "$", 978: "€"}
 UAH = 980
@@ -74,6 +72,15 @@ def parse_bound(value, boundary: str, now_ts: int) -> int:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=KYIV)
     return int(parsed.timestamp())
+
+
+def parse_period(since, until, now_ts: int) -> tuple[int | None, int | None]:
+    """Необов'язкові межі періоду since/until із перевіркою порядку."""
+    since_ts = parse_bound(since, "since", now_ts) if since else None
+    until_ts = parse_bound(until, "until", now_ts) if until else None
+    if until_ts is not None and since_ts is not None and until_ts < since_ts:
+        raise ValueError("until раніше за since")
+    return since_ts, until_ts
 
 
 def to_units(minor) -> float | None:
@@ -146,6 +153,7 @@ def project_transaction(
     account: str,
     account_currency: int | None,
     lookup: dict[int, float],
+    category: str,
 ) -> dict:
     """Запис витягу -> рядок кешу з копіями в minor-одиницях та одиницях."""
     time_ts = record.get("time")
@@ -160,7 +168,7 @@ def project_transaction(
         ),
         "description": record.get("description"),
         "mcc": record.get("mcc"),
-        "category": mcc_label(record.get("mcc")),
+        "category": category,
         "hold": record.get("hold"),
         "currencyCode": account_currency,
         "operationCurrencyCode": record.get("currencyCode"),

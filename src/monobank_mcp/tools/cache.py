@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -12,8 +13,9 @@ from pydantic import Field
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.client import MonobankClient
 from monobank_mcp.config import Config
+from monobank_mcp.ledger import load_entries
 from monobank_mcp.tools.common import (
-    parse_bound, parse_mcc_filter, rate_lookup, split_csv, to_json,
+    parse_mcc_filter, parse_period, rate_lookup, split_csv, to_json,
     project_transaction,
 )
 
@@ -44,11 +46,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "жодного запиту до банку: фільтр за рахунками ('all' або id через "
             "кому), період since/until (YYYY-MM-DD, ISO 8601, unix-секунди), "
             "напрямок (income — надходження, expense — витрати, all — усі), MCC "
-            "(одне число або список через кому), limit і sort ('time' — новіші "
+            "(одне число або список через кому), query — текст в описі, limit і sort ('time' — новіші "
             "перші, 'amount' — за модулем суми). Кожний рядок містить amountMinor "
             "(копійки валюти рахунку), amount (одиниці валюти) та amountUah з "
             "amountUnit='UAH' (гривні за останнім кешованим курсом "
-            "get_currency_rates; без знімка — None). Каталог кешу — "
+            "get_currency_rates; без знімка — None), category (з урахуванням "
+            "власних правил) та ownTransfer (переказ між своїми рахунками). Каталог кешу — "
             "MONOBANK_CACHE_DIR."
         ),
         annotations=ToolAnnotations(
@@ -75,6 +78,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         mcc: Annotated[str | None, Field(description=(
             "Фільтр MCC: ціле число або список через кому (наприклад 5411,5812)"
         ))] = None,
+        query: Annotated[str | None, Field(description=(
+            "Текст, що входить в опис транзакції (без урахування регістру)"
+        ))] = None,
         limit: Annotated[int, Field(ge=1, le=MAX_READ_LIMIT, description=(
             f"Максимум рядків у відповіді (по замовчуванню {DEFAULT_READ_LIMIT})"
         ))] = DEFAULT_READ_LIMIT,
@@ -84,40 +90,31 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
     ) -> str:
         now_ts = int(client.now())
         try:
-            since_ts = parse_bound(since, "since", now_ts) if since else None
-            until_ts = parse_bound(until, "until", now_ts) if until else None
+            since_ts, until_ts = parse_period(since, until, now_ts)
             mcc_set = parse_mcc_filter(mcc)
         except ValueError as exc:
             raise ToolError(str(exc)) from None
-        if until_ts is not None and since_ts is not None and until_ts < since_ts:
-            raise ToolError("until раніше за since")
 
         store = CacheStore(config.cache_dir)
         lookup = rate_lookup(store.load_currency_rates())
         rows: list[dict] = []
-        for account in _select_accounts(store, accounts):
-            currency = store.account_currency(account)
-            for record in store.load_account(account):
-                if not isinstance(record, dict):
-                    continue
-                ts = record.get("time")
-                if isinstance(ts, int):
-                    if since_ts is not None and ts < since_ts:
-                        continue
-                    if until_ts is not None and ts > until_ts:
-                        continue
-                amount = record.get("amount")
-                if direction == "income" and not (
-                    isinstance(amount, (int, float)) and amount > 0
-                ):
-                    continue
-                if direction == "expense" and not (
-                    isinstance(amount, (int, float)) and amount < 0
-                ):
-                    continue
-                if mcc_set is not None and record.get("mcc") not in mcc_set:
-                    continue
-                rows.append(project_transaction(record, account, currency, lookup))
+        needle = (query or "").casefold()
+        for entry in load_entries(store, _select_accounts(store, accounts), since_ts, until_ts):
+            record = entry.record
+            amount = record.get("amount") or 0
+            if direction == "income" and amount <= 0:
+                continue
+            if direction == "expense" and amount >= 0:
+                continue
+            if mcc_set is not None and record.get("mcc") not in mcc_set:
+                continue
+            if needle not in str(record.get("description") or "").casefold():
+                continue
+            row = project_transaction(
+                record, entry.account, entry.currency, lookup, entry.category
+            )
+            row["ownTransfer"] = entry.own_transfer
+            rows.append(row)
 
         if sort == "time":
             rows.sort(key=lambda r: (r.get("time") or 0), reverse=True)
@@ -143,7 +140,8 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         description=(
             "Показати стан локального кешу транзакцій: каталог (MONOBANK_CACHE_DIR), "
             "кількість записів на рахунок, час найстарішого/найновішого запису, "
-            "час останнього crawl_transactions, дату оновлення мети та ознаку "
+            "час останнього crawl_transactions, syncedTo (до якого моменту вся "
+            "історія завантажена; null — ще не вся) та ознаку "
             "застарівання (старше 24 годин — stale, свіжий день — fresh). "
             "Використовуй перед read_cache/analyze_spending, щоб зрозуміти, чи "
             "варто спочатку оновити історію через crawl_transactions."
@@ -161,16 +159,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         now_ts = int(client.now())
         stale_after = 86400
         accounts = {}
-        for account, entry in stats["accounts"].items():
+        for account, entry in stats.items():
             last_crawl = entry.get("lastCrawl")
             age = None
             if last_crawl:
                 try:
-                    from datetime import datetime, timezone
-                    dt = datetime.strptime(last_crawl, "%Y-%m-%dT%H:%M:%SZ").replace(
-                        tzinfo=timezone.utc
-                    )
-                    age = now_ts - int(dt.timestamp())
+                    age = now_ts - int(datetime.fromisoformat(last_crawl).timestamp())
                 except ValueError:
                     age = None
             merged = dict(entry)
@@ -178,10 +172,12 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             merged["stale"] = None if age is None else age > stale_after
             accounts[account] = merged
         return to_json({
-            "cacheDir": stats["cacheDir"],
+            "cacheDir": store.cache_dir,
             "exportDir": config.export_dir,
             "fixturesMode": bool(config.fixtures_dir),
             "accounts": accounts,
             "empty": not accounts,
-            "updated": stats.get("updated"),
+            "updated": max(
+                (a["lastCrawl"] for a in accounts.values() if a["lastCrawl"]), default=None
+            ),
         })

@@ -104,8 +104,8 @@ class MonobankClient:
         self._now = now if now is not None else time.time
         self._rng = rng if rng is not None else random.Random()
         self._bucket = _TokenBucket(config.request_interval, self._now, self._sleep)
-        # id рахунку/банки -> валюта з останнього client-info цього процесу.
-        self.account_currencies: dict[str, int] = {}
+        # id рахунку/банки -> запис з останнього client-info цього процесу.
+        self.known_accounts: dict[str, dict] = {}
         self._http: httpx.AsyncClient | None = None
         if not config.fixtures_dir:
             self._http = httpx.AsyncClient(
@@ -290,8 +290,8 @@ class MonobankClient:
                 "BANK_RESPONSE", "Неочікувана форма відповіді client-info."
             )
         for entry in [*(data.get("accounts") or []), *(data.get("jars") or [])]:
-            if isinstance(entry, dict) and isinstance(entry.get("currencyCode"), int):
-                self.account_currencies[entry.get("id")] = entry["currencyCode"]
+            if isinstance(entry, dict) and entry.get("id"):
+                self.known_accounts[entry["id"]] = entry
         return data
 
     async def get_statement(self, account: str, from_ts: int, to_ts: int) -> list:
