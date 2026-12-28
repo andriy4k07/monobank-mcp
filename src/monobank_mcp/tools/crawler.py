@@ -40,7 +40,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "добору історії виставіть MONOBANK_REQUEST_INTERVAL=3.0: банк "
             "робить 429 липкими після довгого краулу, а повільніший темп "
             "заздалегідь дешевший за backoff. Повертає на акаунт "
-            "{account, count, oldest, stopReason} або {account, error}. Після crawl читайте кеш "
+            "{account, count, oldest, stopReason} (за потреби — "
+            "possiblyTruncated і rejectedRanges: діапазони, відбиті банком "
+            "через 400) або {account, error, partial}. Після crawl читайте кеш "
             "через read_cache / analyze_spending — без мережі."
         ),
         annotations=ToolAnnotations(
@@ -124,7 +126,14 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                     page_limit=config.page_limit,
                 ))
             except SafeError as exc:
-                results.append({"account": account, "error": str(exc)})
+                # Незавершений акаунт не повинен виглядати завершеним:
+                # lastCrawl + stopReason='error:<code>' у сховищі, partial у
+                # результаті (інакше cache_status показує лише count/newest/
+                # oldest — як у live-лозі загиблі UAH-рахунки).
+                store.mark_crawled(account, stop_reason=f"error:{exc.code}", synced_to=None)
+                results.append({
+                    "account": account, "error": str(exc), "partial": True,
+                })
                 if exc.code in _SYSTEMIC_ERRORS:
                     results.extend(
                         {"account": a, "error": "[SKIPPED] Не завантажувався через "
@@ -140,7 +149,11 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
                 "stopReason: empty_stop — ліміт порожніх вікон, "
                 "reached_since — досягнуто 'since', "
                 "incremental — дочитано нове поверх повної історії, "
-                "reached_history_start — досягнуто 2017 року. error — рахунок "
-                "завантажено не повністю; уже отримані вікна збережено."
+                "reached_history_start — досягнуто 2017 року, "
+                "reached_data_floor — старіші вікна відхилені банком (400): "
+                "глибше даних немає; відбиті діапазони — у rejectedRanges. "
+                "partial/error — рахунок завантажено не повністю (у кеші — "
+                "лише вже отримані вікна, stopReason='error:<code>'); "
+                "виклич crawl повторно для таких рахунків."
             ),
         })

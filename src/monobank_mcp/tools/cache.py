@@ -140,7 +140,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         description=(
             "Показати стан локального кешу транзакцій: каталог (MONOBANK_CACHE_DIR), "
             "кількість записів на рахунок, час найстарішого/найновішого запису, "
-            "час останнього crawl_transactions, syncedTo (до якого моменту вся "
+            "час останнього crawl_transactions, stopReason ('error:<code>' — "
+            "краул обірвався, рахунок неповний, повтори crawl_transactions) "
+            "та syncedTo (до якого моменту вся "
             "історія завантажена; null — ще не вся) та ознаку "
             "застарівання (старше 24 годин — stale, свіжий день — fresh). "
             "Використовуй перед read_cache/analyze_spending, щоб зрозуміти, чи "
