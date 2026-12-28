@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
 
 ACCOUNTS_SUBDIR = "accounts"
 META_NAME = "meta.json"
@@ -29,6 +32,23 @@ def _atomic_write(path: str, payload) -> None:
     os.replace(tmp, path)
 
 
+def _load_json(path: str):
+    """JSON з файла кешу; None — файла немає або він пошкоджений.
+
+    Пошкоджений файл відкладається як <path>.bad: інакше наступний запис
+    мовчки затер би його порожніми даними.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except OSError:
+        return None
+    except ValueError:
+        logger.warning("corrupted cache file set aside: %s.bad", os.path.basename(path))
+        os.replace(path, f"{path}.bad")
+        return None
+
+
 def _utc_iso(ts: float | None = None) -> str:
     dt = datetime.fromtimestamp(time.time() if ts is None else ts, timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -45,11 +65,7 @@ class CacheStore:
     # ------------------------------------------------------------- meta
 
     def _load_meta(self) -> dict:
-        try:
-            with open(self.meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-        except (OSError, ValueError):
-            return {"accounts": {}}
+        meta = _load_json(self.meta_path)
         if not isinstance(meta, dict):
             return {"accounts": {}}
         meta.setdefault("accounts", {})
@@ -66,20 +82,9 @@ class CacheStore:
 
     def load_account(self, account: str) -> list[dict]:
         """Список збережених записів акаунта (порожній, якщо кешу немає)."""
-        try:
-            with open(self.account_path(account), encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return []
+        data = _load_json(self.account_path(account))
         records = data.get("records") if isinstance(data, dict) else None
         return records if isinstance(records, list) else []
-
-    def known_ids(self, account: str) -> set[str]:
-        return {
-            str(r.get("id"))
-            for r in self.load_account(account)
-            if isinstance(r, dict) and r.get("id")
-        }
 
     def save_records(self, account: str, records: list[dict]) -> None:
         """Checkpoint: повна перечитка-перезапис файла акаунта."""
@@ -88,28 +93,46 @@ class CacheStore:
             {"account": account, "records": records, "savedAt": _utc_iso()},
         )
 
-    def add_records(self, account: str, items: list[dict]) -> int:
-        """Додає нові записи (дедуплікація за id); повертає число доданих."""
+    def add_records(
+        self,
+        account: str,
+        items: list[dict],
+        *,
+        window: tuple[int, int] | None = None,
+    ) -> int:
+        """Upsert за id (свіжа відповідь банку важливіша); повертає число нових.
+
+        window — період, за який items є повною відповіддю банку: кешовані
+        холди всередині нього, яких у відповіді вже немає (скасовані або
+        проведені під іншим id), прибираються, щоб не рахувати їх двічі.
+        """
         existing = self.load_account(account)
-        seen = {str(r.get("id")) for r in existing if r.get("id")}
-        added = 0
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            key = str(item.get("id"))
-            if not item.get("id") or key in seen:
-                continue
-            seen.add(key)
-            existing.append(item)
-            added += 1
-        self.save_records(account, existing)
-        if added or existing:
+        fetched = {
+            str(i["id"]): i for i in items if isinstance(i, dict) and i.get("id")
+        }
+        merged = {}
+        for record in existing:
+            key, ts = str(record.get("id")), record.get("time")
+            stale_hold = (
+                window is not None
+                and record.get("hold")
+                and key not in fetched
+                and isinstance(ts, int)
+                and window[0] < ts < window[1]
+            )
+            if not stale_hold:
+                merged[key] = record
+        added = len(fetched.keys() - merged.keys())
+        merged.update(fetched)
+        records = list(merged.values())
+        if records != existing:
+            self.save_records(account, records)
             meta = self._load_meta()
             entry = meta["accounts"].setdefault(account, {})
-            entry["count"] = len(existing)
-            times = [r.get("time") for r in existing if isinstance(r.get("time"), int)]
-            entry["oldest"] = min(times) if times else None
-            entry["newest"] = max(times) if times else None
+            times = [r["time"] for r in records if isinstance(r.get("time"), int)]
+            entry["count"] = len(records)
+            entry["oldest"] = min(times, default=None)
+            entry["newest"] = max(times, default=None)
             self._save_meta(meta)
         return added
 
@@ -183,10 +206,6 @@ class CacheStore:
 
     def load_currency_rates(self) -> list[dict]:
         """Останній збережений знімок курсів (порожній список, якщо немає)."""
-        try:
-            with open(os.path.join(self.cache_dir, CURRENCY_NAME), encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return []
+        data = _load_json(os.path.join(self.cache_dir, CURRENCY_NAME))
         rates = data.get("rates") if isinstance(data, dict) else None
         return rates if isinstance(rates, list) else []

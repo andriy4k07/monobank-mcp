@@ -11,7 +11,7 @@ import pytest
 
 from monobank_mcp.client import MonobankClient, SafeError
 
-from conftest import FakeClock, make_client, make_config
+from conftest import DAY, NOW, FakeClock, make_client, make_config
 
 TOKEN = "-".join(("synthetic", "test", "token"))  # конкатенація: див. conftest
 BODY_SECRET_MARKER = "SECRET-BODY-MARKER"
@@ -178,10 +178,9 @@ async def test_fixture_mode_no_http(tmp_path):
     client._http = httpx.AsyncClient(transport=httpx.MockTransport(exploding))
     info = await client.get_client_info()
     assert info["name"] == "Тестовий Тест"
-    statement = await client.get_statement("acct-uah-01", 10, 20)
-    assert len(statement) == 30
-    cursor = await client.get_transactions_cursor()
-    assert cursor[0]["account"] == "acct-uah-01"
+    # Фікстура фільтрується за періодом запиту, як у банку.
+    assert len(await client.get_statement("acct-uah-01", NOW - 31 * DAY, NOW)) == 30
+    assert await client.get_statement("acct-uah-01", 10, 20) == []
     await client.aclose()
 
 
@@ -191,4 +190,18 @@ async def test_fixture_missing(tmp_path):
     with pytest.raises(SafeError) as excinfo:
         await client.get_statement("acct-missing-99", 10, 20)
     assert excinfo.value.code == "FIXTURE_MISSING"
+    await client.aclose()
+
+
+async def test_429_without_retry_after_outlasts_documented_limit(tmp_path):
+    """Документований ліміт — 1 запит на 60 с: повтори мають його перечекати."""
+    cfg = make_config(tmp_path, fixtures=False)
+    clock = FakeClock()
+    handler, calls = handler_for((429, None, {}))
+    client = make_client(cfg, clock=clock, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.get_client_info()
+    assert excinfo.value.code == "RATE_LIMITED"
+    # Джиттер у тестах завжди 1.5; у найгіршому випадку він 0.5.
+    assert sum(clock.sleeps) / 1.5 * 0.5 > 60
     await client.aclose()

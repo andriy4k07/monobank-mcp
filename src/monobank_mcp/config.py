@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "https://api.monobank.ua"
 
@@ -34,21 +35,15 @@ DEFAULT_TIMEOUT = 20
 
 # Жорсткий ліміт /personal/statement: за офіційною OpenAPI-специфікацією
 # (v250818, api.monobank.ua/docs) — «не більше 500» записів на виклик.
-# Безпечне значення за замовчуванням — 500: len >= 500 рахується можливим
-# обрізанням. Якщо сервер насправді віддає до 1000 (емпірично розрізнити
-# не вдалося: найбільша спостерігана сторінка на реальному акаунті — 102),
-# надмірне дрібнення нічого не псує: повне вікно на 1000 записів — це теж
-# >= 500, тому воно так само нарізається підвікнами. Перевизначається
-# MONOBANK_PAGE_LIMIT (і зменшується в тестах для перевірки межі).
+# Повна сторінка означає, що є що дочитувати. MONOBANK_PAGE_LIMIT може лише
+# зменшити поріг (так тести перевіряють межу).
 DEFAULT_PAGE_LIMIT = 500
 
 # Хардліміт API: період витягу не більше 31 доби, інакше 400.
 STATEMENT_MAX_PERIOD_SECONDS = 2682000  # 31 доба + 1 година запасу
 
-# Довжина підвікна, на яке crawler нарізає вікно, що влучило в ліміт записів.
-CRAWLER_SUBSLICE_DAYS = 7
-
-DAY_SECONDS = 86400
+# monobank запустився восени 2017: старішої історії не існує, глибше не крутимо.
+HISTORY_FLOOR_TS = 1483228800  # 2017-01-01T00:00:00Z
 
 
 class ConfigError(Exception):
@@ -108,7 +103,7 @@ def _env_secret(name: str) -> str:
 
     Из файла срезаются только хвостовые \\r\\n. Одновременное задание обоих
     вариантов и нечитаемый файл — ошибка запуска; текст ошибки называет
-    переменную и путь, но не содержимое.
+    переменную, но не путь (туда могли вставить сам токен) и не содержимое.
     """
     value = os.environ.get(name, "")
     path = os.environ.get(f"{name}_FILE", "")
@@ -122,7 +117,7 @@ def _env_secret(name: str) -> str:
     except (OSError, UnicodeDecodeError) as exc:
         # str(exc) у UnicodeDecodeError містить байти файлу — беремо лише тип.
         raise ConfigError(
-            f"{name}_FILE: не вдалося прочитати файл {path} ({type(exc).__name__})"
+            f"{name}_FILE: не вдалося прочитати файл ({type(exc).__name__})"
         ) from None
 
 
@@ -145,7 +140,7 @@ def _resolve_token() -> str:
 class Config:
     base_url: str = DEFAULT_BASE_URL
     # ТокенPersonal API; никогда не пишется в логи и ответы инструментов.
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     # Каталог кэша выписок и метаданных (по умолчанию XDG ~/.cache/monobank-mcp).
     cache_dir: str = ""
     # Каталог разрешённых выгрузок export_cache (по умолчанию <cache_dir>/exports).
@@ -187,10 +182,20 @@ def load_config() -> Config:
     )
     cfg.empty_stop = _env_int("MONOBANK_EMPTY_STOP", DEFAULT_EMPTY_STOP)
     cfg.mask_pii = _env_bool("MONOBANK_MASK_PII", True)
-    cfg.timeout = _env_float("MONOBANK_TIMEOUT", DEFAULT_TIMEOUT)
-    cfg.page_limit = _env_int("MONOBANK_PAGE_LIMIT", DEFAULT_PAGE_LIMIT)
+    cfg.timeout = _env_float("MONOBANK_TIMEOUT", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT
+    # Понад офіційні 500 не піднімаємо: повна сторінка виглядала б неповною.
+    cfg.page_limit = min(
+        _env_int("MONOBANK_PAGE_LIMIT", DEFAULT_PAGE_LIMIT), DEFAULT_PAGE_LIMIT
+    )
+    url = urlsplit(cfg.base_url)
+    if url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ConfigError(
+            "MONOBANK_BASE_URL: потрібен https:// — інакше токен піде відкритим текстом"
+        )
     if not cfg.cache_dir:
         cfg.cache_dir = default_cache_dir()
+        if cfg.fixtures_dir:  # синтетичні дані не змішуємо зі справжнім кешем
+            cfg.cache_dir += "-fixtures"
     if not cfg.export_dir:
         cfg.export_dir = os.path.join(cfg.cache_dir, "exports")
     if not cfg.fixtures_dir and not cfg.api_key:

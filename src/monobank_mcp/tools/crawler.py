@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
@@ -16,16 +15,11 @@ from monobank_mcp.config import Config
 from monobank_mcp.crawler import crawl_account
 from monobank_mcp.tools.common import parse_bound, split_csv, to_json
 
-logger = logging.getLogger(__name__)
 
-
-def _account_currency(data: dict, account: str) -> int | None:
-    for group in ("accounts", "jars"):
-        for entry in data.get(group) or []:
-            if isinstance(entry, dict) and entry.get("id") == account:
-                code = entry.get("currencyCode")
-                return code if isinstance(code, int) else None
-    return None
+# Збій не конкретного рахунку, а зв'язку чи токена: решта рахунків теж впаде.
+_SYSTEMIC_ERRORS = frozenset(
+    {"RATE_LIMITED", "NETWORK_ERROR", "BANK_UNAVAILABLE", "TOKEN_REJECTED"}
+)
 
 
 def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
@@ -34,16 +28,16 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         title="Завантажити історію транзакцій у кеш",
         description=(
             "Завантажити історію транзакцій monobank у локальний кеш вікнами по "
-            "31 доба (ліміт API), автоматично нарізаючи 7-денні підвікна, коли вікно "
-            "влучило в ліміт записів (500 за замовчуванням, MONOBANK_PAGE_LIMIT). "
-            "Записи дедуплікуються за id, "
-            "checkpoint зберігається на диск після кожного акаунта. Зупинка: "
-            "MONOBANK_EMPTY_STOP (по замовчуванню 12) послідовних порожніх вікон "
-            "на акаунт, досягнення 'since', або найстарішої транзакції з "
-            "/personal/transactions/cursor. accounts='all' — усі рахунки та "
+            "31 доба (ліміт API), автоматично дочитуючи повні сторінки (500 "
+            "записів). Записи оновлюються за id (холд замінюється проведеною "
+            "операцією), checkpoint зберігається на диск після кожного вікна. "
+            "Зупинка: MONOBANK_EMPTY_STOP (по замовчуванню 12) послідовних "
+            "порожніх вікон на акаунт або досягнення 'since'. Для оновлення "
+            "вже завантаженої історії передавай since — без нього вона "
+            "читається заново. accounts='all' — усі рахунки (з ФОП) та "
             "jars з get_client_info; або id через кому. full=true — крутити до "
             "початку історії, ігноруючи порожні вікна. Повертає на акаунт "
-            "{account, count, oldest, stopReason}. Після crawl читайте кеш "
+            "{account, count, oldest, stopReason} або {account, error}. Після crawl читайте кеш "
             "через read_cache / analyze_spending — без мережі."
         ),
         annotations=ToolAnnotations(
@@ -90,7 +84,6 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             for entry in info.get(group) or []
             if isinstance(entry, dict)
             and entry.get("id")
-            and entry.get("type") != "fop"
         ]
         if accounts.strip().lower() in ("", "all"):
             targets = all_ids
@@ -109,30 +102,40 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
 
         store = CacheStore(config.cache_dir)
         results = []
-        for account in targets:
-            # Валюта акаунта — для коректної конвертації в read_cache.
-            currency = _account_currency(info, account)
-            result = await crawl_account(
-                client,
-                store,
-                account,
-                now_ts=now_ts,
-                since_ts=since_ts,
-                until_ts=until_ts,
-                full=full,
-                empty_stop=config.empty_stop,
-                page_limit=config.page_limit,
-            )
+        for index, account in enumerate(targets):
+            # Валюта — до crawl: обірваний crawl теж лишає записи в кеші.
+            currency = client.account_currencies.get(account)
             if currency is not None:
                 store.set_account_currency(account, currency)
-            results.append(result)
+            try:
+                results.append(await crawl_account(
+                    client,
+                    store,
+                    account,
+                    now_ts=now_ts,
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                    full=full,
+                    empty_stop=config.empty_stop,
+                    page_limit=config.page_limit,
+                ))
+            except SafeError as exc:
+                results.append({"account": account, "error": str(exc)})
+                if exc.code in _SYSTEMIC_ERRORS:
+                    results.extend(
+                        {"account": a, "error": "[SKIPPED] Не завантажувався через "
+                                                "попередню помилку."}
+                        for a in targets[index + 1:]
+                    )
+                    break
         return to_json({
             "accounts": results,
             "cacheDir": config.cache_dir,
             "pageLimit": config.page_limit,
             "note": (
-                "stopReason: empty_stop — Reached the empty window limit, "
-                "reached_since — limit reached 'since', "
-                "reached_history_start — oldest transaction from cursor."
+                "stopReason: empty_stop — ліміт порожніх вікон, "
+                "reached_since — досягнуто 'since', "
+                "reached_history_start — досягнуто 2017 року. error — рахунок "
+                "завантажено не повністю; уже отримані вікна збережено."
             ),
         })
