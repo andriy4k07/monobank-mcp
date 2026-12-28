@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -68,7 +68,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         until: Annotated[str | None, Field(description=(
             "Кінець періоду (включно)"
         ))] = None,
-        direction: Annotated[str, Field(description=(
+        direction: Annotated[Literal["all", "income", "expense"], Field(description=(
             "'all' (по замовчуванню), 'income' (додатні суми) або "
             "'expense' (від'ємні)"
         ))] = "all",
@@ -78,14 +78,10 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         limit: Annotated[int, Field(ge=1, le=MAX_READ_LIMIT, description=(
             f"Максимум рядків у відповіді (по замовчуванню {DEFAULT_READ_LIMIT})"
         ))] = DEFAULT_READ_LIMIT,
-        sort: Annotated[str, Field(description=(
+        sort: Annotated[Literal["time", "amount"], Field(description=(
             "'time' — новіші перші (по замовчуванню), 'amount' — за модулем суми"
         ))] = "time",
     ) -> str:
-        if direction not in ("all", "income", "expense"):
-            raise ToolError("direction має бути 'all', 'income' або 'expense'")
-        if sort not in ("time", "amount"):
-            raise ToolError("sort має бути 'time' або 'amount'")
         now_ts = int(client.now())
         try:
             since_ts = parse_bound(since, "since", now_ts) if since else None
@@ -100,7 +96,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
         lookup = rate_lookup(store.load_currency_rates())
         rows: list[dict] = []
         for account in _select_accounts(store, accounts):
-            currency = store.account_currency(account) or 980
+            currency = store.account_currency(account)
             for record in store.load_account(account):
                 if not isinstance(record, dict):
                     continue

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
 
 from monobank_mcp.client import MonobankClient, SafeError
 from monobank_mcp.config import Config
@@ -42,10 +40,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             "Отримати з monobank список рахунків клієнта: id рахунку,Masked PAN, "
             "валюта (980 гривня, 840 долар, 978 євро) з символом, баланс і "
             "кредитний ліміт (копійки в полі *_minor, гривні/долари/євро — у полі "
-            "без суфікса), тип картки (black/white/diia), IBAN, а також "
-            "банки-сховища (jars) з метою накопичення. Поле name містить ПІБ, а "
-            "iban — повний номер, доки mask_pii=false; по замовчуванню mask_pii "
-            "бере значення MONOBANK_MASK_PII (true). Технічні поля "
+            "без суфікса), тип рахунку (black/white/fop тощо), IBAN, а також "
+            "банки-сховища (jars) з метою накопичення. ПІБ та IBAN замасковані, "
+            "якщо власник не вимкнув це в MONOBANK_MASK_PII. Технічні поля "
             "(webHookUrl, permissions, clientId) навмисно не повертаються. "
             "id рахунків звідси передавай у get_statement та crawl_transactions. "
             "Помилка 'TOKEN_REJECTED' означає недійсний токен MONOBANK_API_KEY."
@@ -57,13 +54,9 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             open_world_hint=True,
         ),
     )
-    async def get_client_info(
-        mask_pii: Annotated[bool | None, Field(description=(
-            "Маскувати ПДн (ПІБ до ініціалів, IBAN до префіксу країни). "
-            "Без значення — конфігурація MONOBANK_MASK_PII (по замовчуванню true)"
-        ))] = None,
-    ) -> str:
-        mask = config.mask_pii if mask_pii is None else bool(mask_pii)
+    async def get_client_info() -> str:
+        # Лише конфігурація власника: модель не може зняти маску параметром.
+        mask = config.mask_pii
         try:
             data = await client.get_client_info()
         except SafeError as exc:
@@ -116,6 +109,6 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             ),
             "privacyNote": (
                 "webHookUrl, permissions, clientId не повертаються завжди; "
-                "ПІБ та IBAN маскиються, якщо mask_pii=true."
+                "ПІБ та IBAN маскуються, якщо MONOBANK_MASK_PII=true."
             ),
         })

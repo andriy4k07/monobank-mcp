@@ -7,16 +7,19 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import shutil
+from datetime import datetime, timezone
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from monobank_mcp.cache import CacheStore
+from monobank_mcp.client import SafeError
 from monobank_mcp.server import create_server
-from monobank_mcp.tools.common import rate_lookup
+from monobank_mcp.tools.common import parse_bound, rate_lookup
 
 from conftest import (
     DAY, NOW, FakeClock, FIXTURES_DIR, call_tool, make_client, make_config,
@@ -60,7 +63,8 @@ async def test_all_eight_tools_registered(tmp_path):
     for tool in tools:
         assert tool.title, tool.name
         assert tool.description, tool.name
-        assert tool.annotations.read_only_hint is True
+        # export_cache створює файл — єдиний виняток.
+        assert tool.annotations.read_only_hint is (tool.name != "export_cache")
 
 
 # ------------------------------------------------------------ get_client_info
@@ -90,9 +94,16 @@ async def test_client_info_masks_pii_by_default(tmp_path):
     assert "SYNTHSEND" not in dumped
 
 
-async def test_client_info_mask_off(tmp_path):
-    server = build(tmp_path)
-    data = await call_tool(server, "get_client_info", {"mask_pii": False})
+async def test_client_info_mask_only_from_config(tmp_path):
+    """Маску знімає лише MONOBANK_MASK_PII, а не аргумент від моделі."""
+    tools = {t.name: t for t in await build(tmp_path).list_tools()}
+    assert "mask_pii" not in tools["get_client_info"].input_schema.get("properties", {})
+    data = await call_tool(build(tmp_path), "get_client_info", {"mask_pii": False})
+    assert data["name"] == "Т. Т."
+
+    cfg = make_config(tmp_path, mask_pii=False)
+    server = create_server(cfg, client=make_client(cfg))
+    data = await call_tool(server, "get_client_info")
     assert data["name"] == "Тестовий Тест"
     assert data["accounts"][0]["iban"] == "UA000000000000000000000000001"
 
@@ -102,12 +113,13 @@ async def test_client_info_mask_off(tmp_path):
 
 async def test_statement_window_ok(tmp_path):
     server = build(tmp_path)
+    await call_tool(server, "get_client_info")  # звідси відома валюта рахунку
     data = await call_tool(
         server,
         "get_statement",
         {"account": "acct-uah-01", "from_date": str(NOW - 25 * DAY), "to_date": str(NOW)},
     )
-    assert data["count"] == 30
+    assert data["count"] == 24  # решта 6 записів старші за 25 діб
     assert data["possiblyTruncated"] is False
     assert data["olderRangeEnd"] is None
     salary = next(i for i in data["items"] if i["id"] == "tx-001")
@@ -255,7 +267,7 @@ async def test_crawl_all_and_read_cache(tmp_path):
     by_account = {a["account"]: a for a in crawl["accounts"]}
     assert by_account["acct-uah-01"]["count"] == 30
     assert by_account["acct-usd-02"]["count"] == 4
-    assert by_account["acct-uah-01"]["stopReason"] == "reached_history_start"
+    assert by_account["acct-uah-01"]["stopReason"] == "empty_stop"
 
     rows = await call_tool(
         server, "read_cache", {"direction": "expense", "mcc": "5411"}
@@ -294,13 +306,13 @@ async def test_crawl_all_and_read_cache(tmp_path):
 
 
 async def test_crawl_big_window_page_limit(tmp_path):
-    """Вікно рівно page_limit -> 7-денні підвікна та possiblyTruncated."""
+    """Вікно рівно page_limit -> дочитування, усі записи на місці."""
     server, crawl = await seed(
         tmp_path, page_limit=10, accounts="acct-big-01"
     )
     result = crawl["accounts"][0]
     assert result["count"] == 10
-    assert result["possiblyTruncated"] is True
+    assert "possiblyTruncated" not in result
     assert crawl["pageLimit"] == 10
 
 
@@ -333,6 +345,10 @@ async def test_export_json_csv_and_traversal(tmp_path):
     with open(csv_out["path"], encoding="utf-8-sig") as f:
         header = f.readline().strip()
     assert header.startswith("id,account,time")
+
+    # Наявний файл не перезаписується.
+    with pytest.raises(ToolError, match="уже існує"):
+        await call_tool(server, "export_cache", {"path": "vitraty.csv"})
 
     for bad_path in ("../evil.json", "sub/dir/x.json", "/tmp/evil.json", ".."):
         with pytest.raises(ToolError):
@@ -462,3 +478,95 @@ async def test_prompts_registered(tmp_path):
     messages = await server.get_prompt("audit_vitrat", {"month": "2025-12"})
     text = messages.messages[0].content.text
     assert "crawl_transactions" in text and "analyze_spending" in text
+
+
+# ------------------------------------------------------------ регресії рев'ю
+
+
+def test_parse_bound_uses_kyiv_day():
+    def iso(value, boundary):
+        ts = parse_bound(value, boundary, NOW)
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Літо UTC+3, зима UTC+2.
+    assert iso("2026-07-01", "since") == "2026-06-30 21:00:00"
+    assert iso("2026-07-31", "until") == "2026-07-31 20:59:59"
+    assert iso("2026-12-31", "to_date") == "2026-12-31 21:59:59"
+    assert iso("2026-12-31T10:00:00", "until") == "2026-12-31 08:00:00"
+
+
+async def test_statement_to_date_today_is_clamped_to_now(tmp_path):
+    data = await call_tool(build(tmp_path), "get_statement", {
+        "account": "acct-uah-01", "from_date": "2025-12-17", "to_date": "2025-12-17",
+    })
+    assert data["to"] == NOW
+
+
+async def test_statement_uses_account_currency(tmp_path):
+    server = build(tmp_path)
+    args = {
+        "account": "acct-usd-02",
+        "from_date": str(NOW - 25 * DAY), "to_date": str(NOW),
+    }
+    await call_tool(server, "get_currency_rates")
+    unknown = (await call_tool(server, "get_statement", args))["items"][0]
+    assert unknown["currencyCode"] is None and unknown["amountUah"] is None
+    await call_tool(server, "get_client_info")
+    known = (await call_tool(server, "get_statement", args))["items"][0]
+    assert known["currencyCode"] == 840
+    assert known["amountUah"] == pytest.approx(known["amount"] * 41.5)
+
+
+async def test_analyze_month_is_kyiv_month(tmp_path):
+    server = build(tmp_path)
+    store = CacheStore(str(tmp_path / "cache"))
+    # 2025-10-31T22:30Z — це вже 1 листопада, 00:30 за Києвом.
+    store.add_records("a", [{"id": "x", "time": 1761949800, "amount": -100}])
+    store.set_account_currency("a", 980)
+    data = await call_tool(server, "analyze_spending", {"group_by": "month"})
+    assert data["top"][0]["group"] == "2025-11"
+
+
+async def test_export_csv_neutralizes_formula(tmp_path):
+    server = build(tmp_path)
+    store = CacheStore(str(tmp_path / "cache"))
+    store.add_records("a", [
+        {"id": "x", "time": NOW, "amount": -100, "description": "=HYPERLINK(1)"},
+    ])
+    store.set_account_currency("a", 980)
+    out = await call_tool(server, "export_cache", {"path": "f.csv"})
+    with open(out["path"], encoding="utf-8-sig", newline="") as f:
+        row = next(csv.DictReader(f))
+    assert row["description"] == "'=HYPERLINK(1)"
+    assert row["amount"] == "-1.0"  # числа не чіпаємо
+
+
+@pytest.mark.parametrize(("code", "second"), [
+    ("NOT_FOUND", "ok"), ("RATE_LIMITED", "skipped"),
+])
+async def test_crawl_error_keeps_other_accounts(tmp_path, code, second):
+    """Помилка одного рахунку не губить решту; ФОП завантажується разом з усіма."""
+    cfg = make_config(tmp_path)
+    client = make_client(cfg)
+
+    async def info():
+        client.account_currencies.update({"bad": 840, "fop": 980})
+        return {"accounts": [
+            {"id": "bad", "type": "black"}, {"id": "fop", "type": "fop"},
+        ]}
+
+    async def statement(account, from_ts, to_ts):
+        if account == "bad":
+            raise SafeError(code, "збій")
+        return [{"id": "f1", "time": from_ts + 1, "amount": 5}]
+
+    client.get_client_info, client.get_statement = info, statement
+    data = await call_tool(
+        create_server(cfg, client=client),
+        "crawl_transactions", {"since": str(NOW - DAY)},
+    )
+    bad, fop = data["accounts"]
+    assert code in bad["error"]
+    assert (fop.get("count") == 1) if second == "ok" else ("SKIPPED" in fop["error"])
+    # Валюта збережена, хоча crawl рахунку обірвався.
+    assert CacheStore(cfg.cache_dir).account_currency("bad") == 840

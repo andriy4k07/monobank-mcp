@@ -10,7 +10,7 @@ api.monobank.ua 2026-12-28): {"currencyCodeA": 840, "currencyCodeB": 980,
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -19,14 +19,7 @@ from mcp.types import ToolAnnotations
 from monobank_mcp.client import MonobankClient, SafeError
 from monobank_mcp.config import Config
 from monobank_mcp.cache import CacheStore
-from monobank_mcp.tools.common import to_json
-
-try:  # людяний час курсу — за київським часом
-    from zoneinfo import ZoneInfo
-
-    _KYIV = ZoneInfo("Europe/Kyiv")
-except Exception:  # pragma: no cover — середовище без tzdata: фіксований EET
-    _KYIV = timezone(timedelta(hours=2), "EET")
+from monobank_mcp.tools.common import KYIV, to_json
 
 # ISO 4217 numeric -> alpha. Невідомий код залишається лише числовим.
 CURRENCY_ALPHA = {
@@ -55,7 +48,7 @@ def _code(value) -> int | None:
 
 def _kyiv_iso(ts: int) -> str | None:
     try:
-        return datetime.fromtimestamp(ts, _KYIV).isoformat(timespec="seconds")
+        return datetime.fromtimestamp(ts, KYIV).isoformat(timespec="seconds")
     except (OverflowError, OSError, ValueError):  # pragma: no cover
         return None
 

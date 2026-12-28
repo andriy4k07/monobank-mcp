@@ -14,6 +14,8 @@ dependencies = [
     # напрямую (client.py). Ниже 2024.7.4 — отозванные корневые CA
     # (GHSA-6q48-6c7w-9gw2).
     "certifi>=2024.7.4",
+    # Europe/Kyiv для zoneinfo: на Windows і в slim-образах системної бази немає.
+    "tzdata",
 ]
 
 [project.optional-dependencies]
