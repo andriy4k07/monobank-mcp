@@ -167,6 +167,21 @@ async def test_path_allowlist(tmp_path):
     await client.aclose()
 
 
+async def test_cursor_endpoint_stays_dead(tmp_path):
+    """P3-8: cursor-клас викинуто (404 live, немає в OpenAPI). Перевірка, що
+    він не повернеться: методу немає, а шлях блокується READ_ONLY до HTTP —
+    жодного 404, з'їденого як INFO 'cursor unavailable'."""
+    assert not hasattr(MonobankClient, "get_transactions_cursor")
+    cfg = make_config(tmp_path, fixtures=False)
+    handler, calls = handler_for((200, {}, {}))
+    client = make_client(cfg, transport=httpx.MockTransport(handler))
+    with pytest.raises(SafeError) as excinfo:
+        await client.request("/personal/transactions/cursor")
+    assert excinfo.value.code == "READ_ONLY"
+    assert calls == []  # запит до банку не пішов узагалі
+    await client.aclose()
+
+
 async def test_fixture_mode_no_http(tmp_path):
     """З MONOBANK_FIXTURES_DIR мережі немає — читаються файли."""
     cfg = make_config(tmp_path)  # fixtures=True

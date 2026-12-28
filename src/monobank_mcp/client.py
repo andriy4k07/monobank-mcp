@@ -42,6 +42,11 @@ _STATEMENT_RE = re.compile(
 )
 
 # Дозволені шляхи: фіксований origin, фіксований GET, явний allowlist.
+# _NOTE_: ендпоінт /personal/transactions/cursor СВІДМО виключений: у
+# публічній OpenAPI його немає, живий виклик (2026-12) дає 404. Коду з ним
+# більше не існує — якщо хось «поверне cursor» і почне ковтати 404 як INFO
+# «cursor unavailable», це регресія: поза allowlist шлях блокується READ_ONLY,
+# а справжній 404 логується з контекстом вікна (див. _request_context).
 _ALLOWED_EXACT = frozenset({"/personal/client-info", "/bank/currency"})
 
 # Публічні GET за офіційною специфікацією: X-Token на них НЕ надсилається
