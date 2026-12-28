@@ -36,7 +36,7 @@
 
 | Змінна | Типово | Опис |
 |--------|--------|------|
-| `MONOBANK_MASK_PII` | `true` | Маскування ПІБ та IBAN у `get_client_info`. Вимкнути може лише ця змінна, не модель. `webHookUrl` і `permissions` не повертаються ніколи, навіть при `false` |
+| `MONOBANK_MASK_PII` | `true` | Маскування ПІБ та IBAN у `get_client_info`. Вимкнути може лише ця змінна, не модель. `webHookUrl`, `permissions` і `clientId` не повертаються ніколи, навіть при `false` |
 
 ## Шляхи
 
