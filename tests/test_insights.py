@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -11,7 +12,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from monobank_mcp.cache import CacheStore
 from monobank_mcp.ledger import find_own_transfers, is_refund
 from monobank_mcp.server import create_server
-from monobank_mcp.tools.common import KYIV, convert_to, rate_lookup, to_units
+from monobank_mcp.tools.common import (
+    KYIV, Rates, convert_to, rate_lookup, to_units, to_uah,
+)
 from monobank_mcp.tools.insights import _period_of
 
 from conftest import DAY, NOW, call_tool, make_client, make_config
@@ -503,3 +506,69 @@ async def test_summary_separates_refunds_from_income(store, server):
     assert data["savingsRatePercent"] == 80
     data = await call_tool(server, "analyze_spending")
     assert data["totals"]["totalIn"] == 1100 and data["refunds"] == 100
+
+
+# ------------------------------- фактичне списання (operationAmount) валютних
+
+
+async def test_fx_uah_priced_rows_use_actual_settlement(store, server):
+    """Гривневі операції на валютному рахунку: amountUah — фактичне списання
+    з запису банку, а не конвертація за курсом.
+    Підтверджено розробником персонального API 30.12.2026: «вже є
+    operationAmount». Запис нижче рахує за фактичним курсом 44.50, хоча в
+    кеші лежить знімок 40.0."""
+    ts = at("2025-12-15")
+    # $5.00 списано за ₴222.50 (фактичний курс 44.50) — гривнева номінація.
+    put(store, "usd", ts, -5, "Магазин", operationAmount=-22250, currencyCode=980)
+    # $10.00 — доларова операція: гривневої суми в записі немає, курс 40.0.
+    put(store, "usd", ts, -10, "Steam", operationAmount=-1000, currencyCode=840)
+
+    rows = {r["description"]: r for r in (await call_tool(server, "read_cache"))["rows"]}
+    assert rows["Магазин"]["amountUah"] == -222.5
+    assert rows["Магазин"]["rateSource"] == "operation"
+    assert rows["Steam"]["amountUah"] == -400.0
+    assert rows["Steam"]["rateSource"] == "rate"
+
+    data = await call_tool(server, "analyze_spending", {"accounts": "usd"})
+    assert data["totals"]["totalOut"] == -622.5
+    # Фактичний рядок не «за останнім курсом», доларовий — так.
+    assert data["transactionsAtLatestRate"] == 1
+
+
+async def test_actual_settlement_falls_back_on_garbage(store, server):
+    """Підозрілий operationAmount (0, протилежний знак, рядок) — запису не
+    довіряємо: конвертація за курсом, як раніше."""
+    ts = at("2025-12-15")
+    put(store, "usd", ts, -10, "Нуль", operationAmount=0, currencyCode=980)
+    put(store, "usd", ts + 60, -10, "Знав знак", operationAmount=44000, currencyCode=980)
+    put(store, "usd", ts + 120, -10, "Не число", operationAmount="-44000", currencyCode=980)
+    rows = {r["description"]: r for r in (await call_tool(server, "read_cache"))["rows"]}
+    for name in ("Нуль", "Знав знак", "Не число"):
+        assert rows[name]["amountUah"] == -400.0  # знімок 40.0
+        assert rows[name]["rateSource"] == "rate"
+
+
+async def test_counterparties_use_actual_settlement(store, server):
+    """analyze_counterparties теж бере фактичне списання, а не курс."""
+    put(store, "usd", at("2025-12-10"), -10, "Переказ: Іван П.", 4829,
+        operationAmount=-42000, currencyCode=980)
+    data = await call_tool(server, "analyze_counterparties", {"query": "іван"})
+    ivan = data["top"][0]
+    assert ivan["name"] == "Іван П." and ivan["sent"] == 420.0
+
+
+def test_to_uah_sources_and_negate():
+    rates = Rates(latest={980: Decimal(1), 840: Decimal("42")}, daily={})
+    ts = at("2025-12-15")
+    fx_uah = {"time": ts, "amount": -500, "operationAmount": -22250, "currencyCode": 980}
+    assert to_uah(fx_uah, 840, rates) == (-22250, "operation")
+    assert to_uah(fx_uah, 840, rates, negate=True) == (22250, "operation")
+    fx_usd = {"time": ts, "amount": -500, "operationAmount": -500, "currencyCode": 840}
+    assert to_uah(fx_usd, 840, rates) == (-21000, "rate")
+    assert to_uah(fx_usd, 840, Rates(latest={}, daily={})) == (None, "none")
+    # Гривневий рахунок — сума рахунку, а не operationAmount.
+    assert to_uah({"time": ts, "amount": -500, "operationAmount": -999999,
+                   "currencyCode": 980}, 980, rates) == (-500, "native")
+    # Валютний рахунок без currencyCode — курсова конвертація.
+    assert to_uah({"time": ts, "amount": -500, "operationAmount": -22250}, 840, rates) == (
+        -21000, "rate")

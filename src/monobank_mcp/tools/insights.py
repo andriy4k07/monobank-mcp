@@ -23,7 +23,7 @@ from monobank_mcp.tools.analytics import group_key, spending
 from monobank_mcp.tools.cache import _select_accounts, account_status
 from monobank_mcp.tools.common import (
     KYIV, Rates, bank_json, convert_to, load_rates, parse_period, round_minor,
-    to_units,
+    to_units, to_uah,
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -201,7 +201,7 @@ def compare(
         index = next((i for i, (lo, hi) in spans.items() if lo <= ts < hi), None)
         if index is None:
             continue
-        value = convert_to(-entry.record["amount"], entry.currency, rates.at(ts))
+        value, _source = to_uah(entry.record, entry.currency, rates, negate=True)
         if value is None:
             skipped += 1
             continue
@@ -417,9 +417,7 @@ def register(mcp: MCPServer, client: MonobankClient, config: Config) -> None:
             )
             if needle not in name.casefold():
                 continue
-            value = convert_to(
-                record.get("amount"), entry.currency, rates.at(record["time"])
-            )
+            value, _source = to_uah(record, entry.currency, rates)
             if value is None:
                 skipped += 1
                 continue

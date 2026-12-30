@@ -17,7 +17,8 @@ from monobank_mcp.config import Config
 from monobank_mcp.ledger import Entry, is_refund, load_entries
 from monobank_mcp.tools.cache import _select_accounts
 from monobank_mcp.tools.common import (
-    KYIV, Rates, bank_json, convert_to, load_rates, parse_period, to_units,
+    KYIV, UAH, Rates, bank_json, convert_to, load_rates, parse_period, to_units,
+    to_uah,
 )
 
 
@@ -61,12 +62,16 @@ def spending(
             continue
         possible += entry.transfer == "possible"
         ts = entry.record.get("time")
-        value = convert_to(entry.record.get("amount"), entry.currency, rates.at(ts), currency)
+        if currency == UAH:
+            value, source = to_uah(entry.record, entry.currency, rates)
+        else:
+            value = convert_to(entry.record.get("amount"), entry.currency, rates.at(ts), currency)
+            source = "rate" if value is not None else "none"
         if value is None:
             skipped += 1
             continue
         considered += 1
-        estimated += rates.is_estimate(ts, entry.currency, currency)
+        estimated += source == "rate" and rates.is_estimate(ts, entry.currency, currency)
         if value > 0:
             total_in += value
             refunds += value if is_refund(entry.record) else 0

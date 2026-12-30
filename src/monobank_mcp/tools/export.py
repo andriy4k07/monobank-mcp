@@ -24,7 +24,7 @@ from monobank_mcp.tools.common import project_transaction, load_rates, to_json
 CSV_COLUMNS = [
     "id", "account", "time", "timeIso", "description", "mcc", "category",
     "hold", "currencyCode", "operationCurrencyCode", "amountMinor", "amount",
-    "amountUah", "amountUnit", "ownTransfer", "transferMatch",
+    "amountUah", "rateSource", "amountUnit", "ownTransfer", "transferMatch",
 ]
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EXT_BY_FORMAT = {"csv": ".csv", "json": ".json"}

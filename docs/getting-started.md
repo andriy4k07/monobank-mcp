@@ -62,15 +62,25 @@ export MONOBANK_FIXTURES_DIR=./tests/fixtures
 
 ## 4. Підключення AI-клієнта
 
-Універсальний блок `mcpServers` (Hermes, Claude Desktop, Cursor тощо):
+**Hermes Agent** — `~/.hermes/config.yaml` (шляхи абсолютні):
+
+```yaml
+mcp_servers:
+  monobank:
+    command: "/абсолютний/шлях/до/.venv/bin/monobank-mcp"
+    env:
+      MONOBANK_API_KEY_FILE: "/home/user/.config/monobank/token"
+```
+
+**Claude Desktop / Cursor** — блок `mcpServers` у `claude_desktop_config.json` відповідно в `.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
-    "monobank-mcp": {
+    "monobank": {
       "command": "/абсолютний/шлях/до/.venv/bin/monobank-mcp",
       "env": {
-        "MONOBANK_API_KEY": "ваш_т…44_символи"
+        "MONOBANK_API_KEY_FILE": "/home/user/.config/monobank/token"
       }
     }
   }

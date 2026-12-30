@@ -1,7 +1,7 @@
-<h1 align="center">monobank-mcp</h1>
+<h1 align="center">Monobank MCP Server — Personal Banking API &amp; Finance Analytics</h1>
 
 <p align="center">
-  <strong>Особисті фінанси для AI-агентів</strong>
+  <strong>Read-only self-hosted MCP-сервер для Personal API monobank (Україна): баланси, банківські виписки, історія транзакцій у SQLite й аналітика витрат — для Hermes Agent, Claude Code, Claude Desktop, Cursor та локальних LLM</strong>
 </p>
 
 <p align="center">
@@ -30,11 +30,14 @@
 
 ---
 
-MCP-сервер для читання даних [monobank](https://www.monobank.ua/) через Personal API. Він завантажує історію транзакцій у локальний кеш SQLite, а AI-агент відповідає на питання про баланси, витрати й підписки.
+Monobank MCP Server — це реалізований на Python з відкритим кодом сервер Model Context Protocol (MCP) для українського Personal API monobank.
+
+Під'єднайте особисті банківські рахунки до Hermes Agent, Claude Code, Claude Desktop, Cursor чи локальних LLM. Отримуйте баланси рахунків, банківські виписки, історію транзакцій, «банки» (jars) і курси валют. Аналізуйте доходи, витрати, категорії покупок, регулярні платежі та підписки поверх локальної кешованої бази SQLite.
+
+Сервер працює локально через MCP stdio й не ініціює платежів, переказів чи змін webhook.
 
 - **Лише читання.** Сервер надсилає тільки GET-запити: жодних платежів і webhook.
 - **Локально.** Працює на вашій машині й звертається лише до `api.monobank.ua` і по офіційні курси до `bank.gov.ua` (туди йдуть тільки код валюти й діапазон дат). Результати отримує ваш MCP-клієнт, тож із хмарною моделлю вони потрапляють у її хмару.
-- **Будь-який MCP-клієнт.** Hermes, Claude Code, Claude Desktop, Cursor та інші з підтримкою stdio-серверів.
 
 Це незалежний проєкт, а не офіційний продукт monobank.
 
@@ -67,7 +70,17 @@ python3 -m venv .venv
 
 ### 3. Підключити клієнт
 
-Для Hermes та інших клієнтів із блоком `mcpServers` (шляхи мають бути абсолютними):
+**Hermes Agent** — додайте в `~/.hermes/config.yaml` (шляхи мають бути абсолютними):
+
+```yaml
+mcp_servers:
+  monobank:
+    command: "/шлях/до/monobank-mcp/.venv/bin/monobank-mcp"
+    env:
+      MONOBANK_API_KEY_FILE: "/home/user/.config/monobank/token"
+```
+
+**Claude Desktop** — додайте в `claude_desktop_config.json` (Settings → Developer → Edit Config):
 
 ```json
 {
@@ -82,13 +95,17 @@ python3 -m venv .venv
 }
 ```
 
-Для Claude Code:
+**Cursor** — той самий блок `mcpServers` додайте в `.cursor/mcp.json`.
+
+**Claude Code** — однією командою:
 
 ```sh
 claude mcp add monobank \
   --env MONOBANK_API_KEY_FILE=/home/user/.config/monobank/token \
   -- /шлях/до/monobank-mcp/.venv/bin/monobank-mcp
 ```
+
+Перезапустіть клієнт після зміни конфігурації.
 
 ### 4. Завантажити історію
 
