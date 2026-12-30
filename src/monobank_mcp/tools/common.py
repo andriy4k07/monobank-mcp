@@ -215,6 +215,57 @@ def convert_to(minor, code: int | None, lookup: dict[int, Decimal], target: int 
     return round_minor(value)
 
 
+def actual_uah_minor(record: dict, account_currency) -> int | None:
+    """Фактичне списання в копійках гривні за банківським записом.
+
+    Якщо валютна (не гривнева) операція на іноземному рахунку була номінована
+    в гривні, банк віддає `operationAmount` у копійках валюти операції — це
+    фактичний курс списання, саме його показує застосунок monobank
+    (підтверджено розробником персонального API 30.12.2026: «вже є
+    operationAmount»). Усі інші випадки і будь-які підозрілі значення
+    повертають None -> конвертація за курсом.
+
+    Нюанс даних: `currencyCode` у записі виписки — на практиці валюта
+    *операції*, а не рахунку (специфікація v261218 каже «рахунку»; дані
+    суперечать — «збираються з різних джерел»). Тому умова саме
+    currencyCode == UAH на іноземному рахунку.
+    """
+    if account_currency in (None, UAH):
+        return None
+    if record.get("currencyCode") != UAH:
+        return None
+    operation = record.get("operationAmount")
+    amount = record.get("amount")
+    for value in (operation, amount):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+    if operation == 0 or operation * amount <= 0:
+        return None  # нуль чи різні знаки — запису не довіряємо
+    return round_minor(Decimal(str(operation)))
+
+
+def to_uah(
+    record: dict, account_currency, rates: Rates, negate: bool = False
+) -> tuple[int | None, str]:
+    """Копійки суми запису в гривні та джерело числа.
+
+    Пріоритет: фактичне списання (`operationAmount`, source 'operation') ->
+    курс дня операції (НБУ, де немає — знімок monobank; source 'rate');
+    гривневий рахунок — сума вже в гривні ('native'); нічого ('none').
+    `negate` перевертає знак (звичка доходу/витрати у викликача).
+    """
+    factor = -1 if negate else 1
+    actual = actual_uah_minor(record, account_currency)
+    if actual is not None:
+        return factor * actual, "operation"
+    value = convert_to(
+        record.get("amount"), account_currency, rates.at(record.get("time"))
+    )
+    if value is None:
+        return None, "none"
+    return factor * value, ("native" if account_currency == UAH else "rate")
+
+
 def project_transaction(
     record: dict,
     account: str,
@@ -245,8 +296,8 @@ def project_transaction(
         "commissionMinor": record.get("commissionRate"),
         "cashbackMinor": record.get("cashbackAmount"),
     }
-    row["amountUah"] = to_units(convert_to(
-        record.get("amount"), account_currency, rates.at(time_ts)
-    ))
+    uah_minor, rate_source = to_uah(record, account_currency, rates)
+    row["amountUah"] = to_units(uah_minor)
+    row["rateSource"] = rate_source
     row["amountUnit"] = "UAH"
     return row
