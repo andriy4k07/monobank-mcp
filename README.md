@@ -1,7 +1,7 @@
-<h1 align="center">monobank-mcp</h1>
+<h1 align="center">Monobank MCP Server — Personal Banking API &amp; Finance Analytics</h1>
 
 <p align="center">
-  <strong>Personal finance intelligence for AI agents</strong>
+  <strong>Read-only, self-hosted Model Context Protocol (MCP) server for the Monobank (Ukraine) Personal API — for Hermes Agent, Claude Code, Claude Desktop, Cursor and local LLMs</strong>
 </p>
 
 <p align="center">
@@ -30,11 +30,14 @@
 
 ---
 
-A read-only MCP server for the [monobank](https://www.monobank.ua/) Personal API. It downloads your transaction history into a local SQLite cache and lets an AI agent answer questions about balances, spending and subscriptions.
+Monobank MCP Server is an open-source Python implementation of the Model Context Protocol (MCP) for the Ukrainian Monobank Personal API.
+
+Connect your personal bank accounts to Hermes Agent, Claude Code, Claude Desktop, Cursor or local LLMs. Retrieve account balances, savings jars, bank statements, transaction history and exchange rates. Analyze income, expenses, spending categories, recurring payments and subscriptions using a persistent local SQLite database.
+
+The server runs locally over MCP stdio and does not initiate payments, transfers or webhook changes.
 
 - **Read-only.** The server only sends GET requests: no payments, no webhooks.
 - **Local.** It runs on your machine and talks only to `api.monobank.ua` and, for official exchange rates, `bank.gov.ua` (it sends only a currency code and a date range there). Tool results go to your MCP client, so with a cloud model they reach that cloud.
-- **Any MCP client.** Hermes, Claude Code, Claude Desktop, Cursor and others that support stdio servers.
 
 This is an independent project, not an official monobank product.
 
@@ -67,7 +70,17 @@ Sign in at [api.monobank.ua](https://api.monobank.ua/) and issue a personal toke
 
 ### 3. Connect a client
 
-For Hermes and other clients with an `mcpServers` block (paths must be absolute):
+**Hermes Agent** — add to `~/.hermes/config.yaml` (paths must be absolute):
+
+```yaml
+mcp_servers:
+  monobank:
+    command: "/path/to/monobank-mcp/.venv/bin/monobank-mcp"
+    env:
+      MONOBANK_API_KEY_FILE: "/home/user/.config/monobank/token"
+```
+
+**Claude Desktop** — add to `claude_desktop_config.json` (Settings → Developer → Edit Config):
 
 ```json
 {
@@ -82,13 +95,17 @@ For Hermes and other clients with an `mcpServers` block (paths must be absolute)
 }
 ```
 
-For Claude Code:
+**Cursor** — add the same `mcpServers` block to `.cursor/mcp.json`.
+
+**Claude Code** — one command:
 
 ```sh
 claude mcp add monobank \
   --env MONOBANK_API_KEY_FILE=/home/user/.config/monobank/token \
   -- /path/to/monobank-mcp/.venv/bin/monobank-mcp
 ```
+
+Restart the client after changing its configuration.
 
 ### 4. Load the history
 

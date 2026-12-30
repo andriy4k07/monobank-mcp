@@ -2,9 +2,41 @@
 name = "monobank-mcp"
 version = "0.2.0"
 description = "MCP server for the monobank Personal API: read-only accounts, statements, cache and spending analytics"
+readme = "README.md"
 license = "MIT"
 authors = [{ name = "andriy4k07" }]
 requires-python = ">=3.11"
+keywords = [
+    "monobank",
+    "monobank-api",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "hermes-agent",
+    "claude",
+    "claude-code",
+    "cursor",
+    "personal-finance",
+    "banking-api",
+    "sqlite",
+    "spending-analytics",
+    "local-llm",
+    "ukraine",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     # MCPServer замість FastMCP (імпорт із mcp.server.mcpserver): нижня межа
     # >=2.3 — у 2.0.0 прибраний модуль mcp.server.fastmcp; верхня <3 — захист
@@ -27,6 +59,12 @@ dev = ["pytest", "pytest-asyncio", "pytest-cov"]
 
 [project.scripts]
 monobank-mcp = "monobank_mcp.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/andriy4k07/monobank-mcp"
+Repository = "https://github.com/andriy4k07/monobank-mcp"
+Issues = "https://github.com/andriy4k07/monobank-mcp/issues"
+Documentation = "https://github.com/andriy4k07/monobank-mcp/tree/main/docs"
 
 [build-system]
 requires = ["hatchling"]
